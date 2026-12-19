@@ -1,0 +1,141 @@
+//! cairn — content-addressed directory ledger.
+//! main.rs is clap wiring only; logic lives in the modules.
+
+mod cli;
+mod config;
+mod error;
+mod hash;
+mod ignore;
+mod ledger;
+mod manifest;
+mod reconcile_scan;
+mod scan;
+mod stamp;
+mod verify;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use clap::{CommandFactory, Parser};
+
+use error::{Error, Result};
+
+fn main() {
+    let cli = cli::Cli::parse();
+    let code = match run(&cli) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cairn: {e}");
+            e.exit_code()
+        }
+    };
+    std::process::exit(code);
+}
+
+fn run(cli: &cli::Cli) -> Result<i32> {
+    let jobs = cli.jobs.unwrap_or_else(num_cpus);
+    match &cli.command {
+        cli::Commands::Init { path, force } => {
+            let target = match path {
+                Some(p) => p.clone(),
+                None => cli.root.clone().unwrap_or(std::env::current_dir()?),
+            };
+            scan::cmd_init(&target, *force)
+        }
+        cli::Commands::Scan {
+            exit_code,
+            rebuild,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            scan::cmd_scan(
+                &root,
+                &scan::ScanOpts {
+                    jobs,
+                    json: cli.json,
+                    quiet: cli.quiet,
+                    exit_code: *exit_code,
+                    rebuild: *rebuild,
+                },
+            )
+        }
+        cli::Commands::Status => {
+            let root = resolve_root(cli.root.as_deref())?;
+            scan::cmd_status(&root, jobs, cli.json, cli.quiet)
+        }
+        cli::Commands::Log { since, path } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            ledger::cmd_log(&root, since.as_deref(), path.as_deref(), cli.json)
+        }
+        cli::Commands::Gc {
+            tombstones_older_than,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            ledger::cmd_gc(&root, tombstones_older_than.as_deref(), cli.json)
+        }
+        cli::Commands::Stamp {
+            output,
+            format,
+            include_content: _,
+            manifest_only,
+            no_chunks,
+            label,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            stamp::cmd_stamp(
+                &root,
+                output,
+                &stamp::StampOpts {
+                    format: *format,
+                    manifest_only: *manifest_only,
+                    no_chunks: *no_chunks,
+                    label: label.clone(),
+                },
+                cli.quiet,
+            )
+        }
+        cli::Commands::Manifest {
+            output,
+            no_chunks,
+            label,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            manifest::cmd_manifest(&root, output.as_deref(), *no_chunks, label.as_deref())
+        }
+        cli::Commands::Verify { source } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            verify::cmd_verify(&root, source, jobs, cli.json, cli.quiet)
+        }
+        cli::Commands::Completion { shell } => {
+            let mut cmd = cli::Cli::command();
+            let name = cmd.get_name().to_string();
+            let mut buf = Vec::new();
+            clap_complete::generate(*shell, &mut cmd, name, &mut buf);
+            std::io::stdout().write_all(&buf)?;
+            Ok(0)
+        }
+    }
+}
+
+/// `--root` given: canonicalize it. Otherwise walk up from cwd to the nearest
+/// directory containing `.cairn/`; fall back to cwd (commands that need a
+/// ledger will error clearly there).
+fn resolve_root(given: Option<&Path>) -> Result<PathBuf> {
+    if let Some(p) = given {
+        return p.canonicalize().map_err(|e| {
+            Error::usage(format!("--root {}: {e}", p.display()))
+        });
+    }
+    let cwd = std::env::current_dir()?;
+    for anc in cwd.ancestors() {
+        if anc.join(ledger::CAIRN_DIR).is_dir() {
+            return Ok(anc.to_path_buf());
+        }
+    }
+    Ok(cwd)
+}
+
+fn num_cpus() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}

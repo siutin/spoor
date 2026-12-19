@@ -1,0 +1,681 @@
+//! Scan-vs-ledger diff → event attribution.
+//!
+//! P1 scope: exact matching only — same-path compare, then move attribution
+//! by (dev, inode) pairing and 1:1 hash pairing. Similarity / AMBIGUOUS
+//! buckets are P2 (spec 004) and deliberately absent here.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{json, Value};
+
+use crate::ledger::PrevState;
+use crate::scan::{Entry, EntryType, TreeState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Create,
+    Delete,
+    Move,
+    Modify,
+    Meta,
+    Link,
+    TypeChange,
+}
+
+/// One attributed change between the previous ledger state and a fresh scan.
+/// For `Delete`, `entry` is the last-known (old) entry; otherwise `entry` is
+/// the new-state entry.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub kind: ChangeKind,
+    /// Subject path (post-move path for Move).
+    pub path: String,
+    pub old_path: Option<String>,
+    pub entry: Entry,
+    /// Hash of the previous state where applicable (delete/modify/typechange).
+    pub prev_hash: Option<String>,
+    pub detail: Value,
+}
+
+/// (kind, path, old_path, hash, detail) tuples as inserted into `events`.
+pub type EventParts<'a> = (
+    &'static str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    &'a Value,
+);
+
+impl Change {
+    pub fn events(&self) -> Vec<EventParts<'_>> {
+        match self.kind {
+            ChangeKind::TypeChange => vec![
+                ("delete", &self.path, None, self.prev_hash.as_deref(), &self.detail),
+                ("create", &self.path, None, self.entry.hash.as_deref(), &self.detail),
+            ],
+            ChangeKind::Move => vec![(
+                "move",
+                &self.path,
+                self.old_path.as_deref(),
+                self.entry.hash.as_deref(),
+                &self.detail,
+            )],
+            ChangeKind::Create => vec![(
+                "create",
+                &self.path,
+                None,
+                self.entry.hash.as_deref(),
+                &self.detail,
+            )],
+            ChangeKind::Delete => vec![(
+                "delete",
+                &self.path,
+                None,
+                self.prev_hash.as_deref(),
+                &self.detail,
+            )],
+            ChangeKind::Modify => vec![(
+                "modify",
+                &self.path,
+                None,
+                self.entry.hash.as_deref(),
+                &self.detail,
+            )],
+            ChangeKind::Meta => vec![(
+                "meta",
+                &self.path,
+                None,
+                self.entry.hash.as_deref(),
+                &self.detail,
+            )],
+            ChangeKind::Link => vec![("link", &self.path, None, None, &self.detail)],
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self.kind {
+            ChangeKind::Create => format!("create   {}", self.path),
+            ChangeKind::Delete => format!("delete   {}", self.path),
+            ChangeKind::Move => {
+                format!("move     {} -> {}", self.old_path.as_deref().unwrap_or("?"), self.path)
+            }
+            ChangeKind::Modify => format!("modify   {}", self.path),
+            ChangeKind::Meta => {
+                let fields = self.detail["fields"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                format!("meta     {} ({fields})", self.path)
+            }
+            ChangeKind::Link => {
+                format!("relink   {} -> {}", self.path, self.detail["target_after"].as_str().unwrap_or("?"))
+            }
+            ChangeKind::TypeChange => {
+                format!("retype   {} ({} -> {})", self.path,
+                    self.detail["type_before"].as_str().unwrap_or("?"),
+                    self.detail["type_after"].as_str().unwrap_or("?"))
+            }
+        }
+    }
+
+    pub fn to_json(&self, scan_id: Option<i64>) -> Value {
+        json!({
+            "scan_id": scan_id,
+            "kind": match self.kind {
+                ChangeKind::Create => "create",
+                ChangeKind::Delete => "delete",
+                ChangeKind::Move => "move",
+                ChangeKind::Modify => "modify",
+                ChangeKind::Meta => "meta",
+                ChangeKind::Link => "link",
+                ChangeKind::TypeChange => "retype",
+            },
+            "path": self.path,
+            "old_path": self.old_path,
+            "hash": self.entry.hash,
+            "detail": self.detail,
+        })
+    }
+}
+
+/// Counts by kind for the churn summary line.
+#[derive(Debug, Default)]
+pub struct Summary {
+    pub creates: usize,
+    pub deletes: usize,
+    pub moves: usize,
+    pub modifies: usize,
+    pub metas: usize,
+    pub links: usize,
+    pub typechanges: usize,
+}
+
+impl Summary {
+    pub fn is_empty(&self) -> bool {
+        self.creates + self.deletes + self.moves + self.modifies + self.metas + self.links
+            + self.typechanges
+            == 0
+    }
+
+    pub fn describe(&self) -> String {
+        if self.is_empty() {
+            return "no changes".to_string();
+        }
+        let mut parts = Vec::new();
+        let mut add = |n: usize, one: &str, many: &str| {
+            if n > 0 {
+                parts.push(format!("{n} {}", if n == 1 { one } else { many }));
+            }
+        };
+        add(self.creates, "created", "created");
+        add(self.moves, "moved", "moved");
+        add(self.modifies, "modified", "modified");
+        add(self.metas, "meta change", "meta changes");
+        add(self.links, "relinked", "relinked");
+        add(self.typechanges, "retyped", "retyped");
+        add(self.deletes, "deleted", "deleted");
+        parts.join(", ")
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "created": self.creates,
+            "deleted": self.deletes,
+            "moved": self.moves,
+            "modified": self.modifies,
+            "meta": self.metas,
+            "relinked": self.links,
+            "retyped": self.typechanges,
+        })
+    }
+}
+
+pub fn summarize(changes: &[Change]) -> Summary {
+    let mut s = Summary::default();
+    for c in changes {
+        match c.kind {
+            ChangeKind::Create => s.creates += 1,
+            ChangeKind::Delete => s.deletes += 1,
+            ChangeKind::Move => s.moves += 1,
+            ChangeKind::Modify => s.modifies += 1,
+            ChangeKind::Meta => s.metas += 1,
+            ChangeKind::Link => s.links += 1,
+            ChangeKind::TypeChange => s.typechanges += 1,
+        }
+    }
+    s
+}
+
+/// Metadata-only differences between a previous entry and a fresh scan.
+/// Returns the list of changed field names, or None if identical.
+fn meta_diff(old: &Entry, new: &Entry) -> Option<Vec<&'static str>> {
+    let mut fields = Vec::new();
+    if old.mode != new.mode {
+        fields.push("mode");
+    }
+    if old.uid != new.uid {
+        fields.push("uid");
+    }
+    if old.gid != new.gid {
+        fields.push("gid");
+    }
+    if old.mtime != new.mtime {
+        fields.push("mtime");
+    }
+    if old.nlink != new.nlink {
+        fields.push("nlink");
+    }
+    if old.xattrs != new.xattrs {
+        fields.push("xattrs");
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+/// Path-component edit distance used only to prefer nearer move candidates.
+/// Counts differing components (same-directory rename = 1).
+fn path_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<&str> = a.split('/').collect();
+    let bc: Vec<&str> = b.split('/').collect();
+    let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
+    (ac.len() - common) + (bc.len() - common)
+}
+
+/// Compute the attributed change list between previous ledger state and a
+/// fresh `TreeState`. Pure — no I/O.
+pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
+    let mut changes: Vec<Change> = Vec::new();
+
+    // --- pass 1: same-path comparison ---
+    let mut appeared: Vec<&String> = Vec::new();
+    for (p, ne) in &new.entries {
+        match prev.present.get(p) {
+            None => appeared.push(p),
+            Some(oe) => {
+                if oe.etype != ne.etype {
+                    changes.push(Change {
+                        kind: ChangeKind::TypeChange,
+                        path: p.clone(),
+                        old_path: None,
+                        entry: ne.clone(),
+                        prev_hash: oe.hash.clone(),
+                        detail: json!({
+                            "type_before": oe.etype.as_str(),
+                            "type_after": ne.etype.as_str(),
+                        }),
+                    });
+                    continue;
+                }
+                match ne.etype {
+                    EntryType::File | EntryType::Hardlink => {
+                        if oe.hash != ne.hash {
+                            changes.push(Change {
+                                kind: ChangeKind::Modify,
+                                path: p.clone(),
+                                old_path: None,
+                                entry: ne.clone(),
+                                prev_hash: oe.hash.clone(),
+                                detail: json!({
+                                    "size_before": oe.size,
+                                    "size_after": ne.size,
+                                    "hash_before": oe.hash,
+                                    "hash_after": ne.hash,
+                                }),
+                            });
+                        } else if let Some(fields) = meta_diff(oe, ne) {
+                            changes.push(Change {
+                                kind: ChangeKind::Meta,
+                                path: p.clone(),
+                                old_path: None,
+                                entry: ne.clone(),
+                                prev_hash: None,
+                                detail: json!({"fields": fields}),
+                            });
+                        }
+                    }
+                    EntryType::Symlink => {
+                        if oe.link_target != ne.link_target {
+                            changes.push(Change {
+                                kind: ChangeKind::Link,
+                                path: p.clone(),
+                                old_path: None,
+                                entry: ne.clone(),
+                                prev_hash: None,
+                                detail: json!({
+                                    "target_before": oe.link_target,
+                                    "target_after": ne.link_target,
+                                }),
+                            });
+                        } else if let Some(fields) = meta_diff(oe, ne) {
+                            changes.push(Change {
+                                kind: ChangeKind::Meta,
+                                path: p.clone(),
+                                old_path: None,
+                                entry: ne.clone(),
+                                prev_hash: None,
+                                detail: json!({"fields": fields}),
+                            });
+                        }
+                    }
+                    EntryType::Dir => {
+                        if let Some(fields) = meta_diff(oe, ne) {
+                            changes.push(Change {
+                                kind: ChangeKind::Meta,
+                                path: p.clone(),
+                                old_path: None,
+                                entry: ne.clone(),
+                                prev_hash: None,
+                                detail: json!({"fields": fields}),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let appeared_set: HashSet<&str> = appeared.iter().map(|s| s.as_str()).collect();
+
+    // --- pass 2: move attribution ---
+    // Sources: entries deleted since last scan + older tombstones.
+    let mut sources: Vec<&Entry> = Vec::new();
+    let mut deleted_paths: Vec<&String> = Vec::new();
+    for (p, e) in &prev.present {
+        if !new.entries.contains_key(p) {
+            deleted_paths.push(p);
+            sources.push(e);
+        }
+    }
+    // tombstone sources: skip any whose path also appears live now — those are
+    // handled as same-path revives, not moves.
+    for e in prev.tombstones.values() {
+        if !appeared_set.contains(e.path.as_str()) {
+            sources.push(e);
+        }
+    }
+
+    let mut used_src: HashSet<usize> = HashSet::new();
+    let mut used_dst: HashSet<String> = HashSet::new();
+    let mut moves: Vec<(usize, &Entry)> = Vec::new(); // (src idx, dst)
+
+    // Source lookup by (dev, inode) — strongest pairing signal.
+    // Pairing must be 1:1 on BOTH sides (spec decision #2): a unique source
+    // competing for several same-inode destinations, or several sources for
+    // one destination, is ambiguous → no move; fall through to create+delete.
+    let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
+    for (i, s) in sources.iter().enumerate() {
+        if let (Some(dev), Some(ino)) = (s.dev, s.inode) {
+            src_by_inode.entry((dev, ino)).or_default().push(i);
+        }
+    }
+    let mut dst_by_inode: BTreeMap<(u64, u64), Vec<&String>> = BTreeMap::new();
+    for na_path in &appeared {
+        let na = &new.entries[*na_path];
+        if let (Some(dev), Some(ino)) = (na.dev, na.inode) {
+            dst_by_inode.entry((dev, ino)).or_default().push(*na_path);
+        }
+    }
+    for (key, dsts) in &dst_by_inode {
+        if dsts.len() != 1 {
+            continue; // several new paths share this inode → ambiguous
+        }
+        let na = &new.entries[dsts[0].as_str()];
+        let Some(cands) = src_by_inode.get(key) else { continue };
+        // Type must be compatible: dir<->dir, symlink<->symlink,
+        // content<->content (file/hardlink subtype is position-dependent
+        // and may legitimately change).
+        let avail: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|i| {
+                !used_src.contains(i)
+                    && sources[*i].etype.carries_content() == na.etype.carries_content()
+                    && (sources[*i].etype.carries_content() || sources[*i].etype == na.etype)
+            })
+            .collect();
+        if avail.len() == 1 {
+            used_src.insert(avail[0]);
+            used_dst.insert(na.path.clone());
+            moves.push((avail[0], na));
+        }
+    }
+
+    // Hash pairing for remaining file/hardlink candidates: 1:1 groups only.
+    let mut src_by_hash: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, s) in sources.iter().enumerate() {
+        if used_src.contains(&i) {
+            continue;
+        }
+        if let Some(h) = &s.hash {
+            src_by_hash.entry(h.as_str()).or_default().push(i);
+        }
+    }
+    let mut dst_by_hash: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for na_path in &appeared {
+        if used_dst.contains(na_path.as_str()) {
+            continue;
+        }
+        let na = &new.entries[*na_path];
+        if !na.etype.carries_content() {
+            continue;
+        }
+        if let Some(h) = &na.hash {
+            dst_by_hash.entry(h.as_str()).or_default().push(*na_path);
+        }
+    }
+    for (h, dsts) in &dst_by_hash {
+        if dsts.len() != 1 {
+            continue; // duplicate-content ambiguity: do not guess
+        }
+        let Some(cands) = src_by_hash.get(h) else { continue };
+        let avail: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|i| !used_src.contains(i))
+            .collect();
+        if avail.len() == 1 {
+            used_src.insert(avail[0]);
+            used_dst.insert(dsts[0].clone());
+            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
+        }
+    }
+
+    // Symlink fallback: pair by unique link_target on both sides.
+    let mut src_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, s) in sources.iter().enumerate() {
+        if used_src.contains(&i) {
+            continue;
+        }
+        if let Some(t) = &s.link_target {
+            src_by_target.entry(t.as_str()).or_default().push(i);
+        }
+    }
+    let mut dst_by_target: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+    for na_path in &appeared {
+        if used_dst.contains(na_path.as_str()) {
+            continue;
+        }
+        let na = &new.entries[*na_path];
+        if na.etype != EntryType::Symlink {
+            continue;
+        }
+        if let Some(t) = &na.link_target {
+            dst_by_target.entry(t.as_str()).or_default().push(*na_path);
+        }
+    }
+    for (t, dsts) in &dst_by_target {
+        if dsts.len() != 1 {
+            continue;
+        }
+        let Some(cands) = src_by_target.get(t) else { continue };
+        let avail: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|i| !used_src.contains(i))
+            .collect();
+        if avail.len() == 1 {
+            used_src.insert(avail[0]);
+            used_dst.insert(dsts[0].clone());
+            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
+        }
+    }
+
+    // Emit moves (deterministic order: by old path, then new path).
+    moves.sort_by(|a, b| {
+        (sources[a.0].path.as_str(), a.1.path.as_str())
+            .cmp(&(sources[b.0].path.as_str(), b.1.path.as_str()))
+    });
+    for (si, dst) in moves {
+        let src = sources[si];
+        let mut detail = json!({
+            "inode": src.inode,
+            "path_distance": path_distance(&src.path, &dst.path),
+        });
+        if src.hash != dst.hash && src.etype.carries_content() {
+            detail["hash_changed"] = json!(true);
+        }
+        changes.push(Change {
+            kind: ChangeKind::Move,
+            path: dst.path.clone(),
+            old_path: Some(src.path.clone()),
+            entry: dst.clone(),
+            prev_hash: src.hash.clone(),
+            detail,
+        });
+        // A renamed file whose content also changed records both the move
+        // and the modification.
+        if src.etype.carries_content() && src.hash != dst.hash {
+            changes.push(Change {
+                kind: ChangeKind::Modify,
+                path: dst.path.clone(),
+                old_path: None,
+                entry: dst.clone(),
+                prev_hash: src.hash.clone(),
+                detail: json!({
+                    "size_before": src.size,
+                    "size_after": dst.size,
+                    "hash_before": src.hash,
+                    "hash_after": dst.hash,
+                    "via": "move",
+                }),
+            });
+        }
+    }
+
+    // Remaining deletions (prev-present sources not consumed) → delete events.
+    for p in deleted_paths {
+        let still_used = sources
+            .iter()
+            .enumerate()
+            .any(|(i, s)| used_src.contains(&i) && s.path == *p);
+        if still_used {
+            continue;
+        }
+        let oe = &prev.present[p];
+        changes.push(Change {
+            kind: ChangeKind::Delete,
+            path: p.clone(),
+            old_path: None,
+            entry: oe.clone(),
+            prev_hash: oe.hash.clone(),
+            detail: json!({}),
+        });
+    }
+
+    // Remaining appeared → create events.
+    for p in appeared {
+        if used_dst.contains(p.as_str()) {
+            continue;
+        }
+        changes.push(Change {
+            kind: ChangeKind::Create,
+            path: p.clone(),
+            old_path: None,
+            entry: new.entries[p].clone(),
+            prev_hash: None,
+            detail: json!({}),
+        });
+    }
+
+    changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_entry(path: &str, hash: &str, ino: u64) -> Entry {
+        Entry {
+            path: path.to_string(),
+            etype: EntryType::File,
+            hash: Some(hash.to_string()),
+            size: Some(10),
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1.0,
+            inode: Some(ino),
+            dev: Some(1),
+            nlink: Some(1),
+            link_target: None,
+            xattrs: None,
+            chunks: None,
+        }
+    }
+
+    fn prev(entries: Vec<Entry>) -> PrevState {
+        PrevState {
+            present: entries.into_iter().map(|e| (e.path.clone(), e)).collect(),
+            tombstones: BTreeMap::new(),
+        }
+    }
+
+    fn new_state(entries: Vec<Entry>) -> TreeState {
+        TreeState {
+            entries: entries.into_iter().map(|e| (e.path.clone(), e)).collect(),
+        }
+    }
+
+    #[test]
+    fn rename_is_move_not_create_delete() {
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
+        let changes = reconcile(&p, &n);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Move);
+        assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
+        assert_eq!(changes[0].path, "b.txt");
+    }
+
+    #[test]
+    fn rename_hash_only_still_moves() {
+        // Different inode recorded (hint lost) but same content, 1:1 group.
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![file_entry("b.txt", "h1", 99)]);
+        let changes = reconcile(&p, &n);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Move);
+    }
+
+    #[test]
+    fn duplicate_content_is_not_guessed() {
+        // One delete, two appears with same hash → ambiguous → create+delete.
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![
+            file_entry("b.txt", "h1", 7),
+            file_entry("c.txt", "h1", 8),
+        ]);
+        let changes = reconcile(&p, &n);
+        let kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
+        assert!(kinds.contains(&ChangeKind::Delete));
+        assert_eq!(
+            kinds.iter().filter(|k| **k == ChangeKind::Create).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn edit_is_modify() {
+        let mut ne = file_entry("a.txt", "h2", 42);
+        ne.size = Some(20);
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![ne]);
+        let changes = reconcile(&p, &n);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Modify);
+    }
+
+    #[test]
+    fn chmod_is_meta() {
+        let mut ne = file_entry("a.txt", "h1", 42);
+        ne.mode = 0o755;
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![ne]);
+        let changes = reconcile(&p, &n);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Meta);
+    }
+
+    #[test]
+    fn tombstone_is_move_source() {
+        // 'a' was tombstoned earlier; now its content reappears at 'b'.
+        let p = PrevState {
+            present: BTreeMap::new(),
+            tombstones: [("a.txt".to_string(), file_entry("a.txt", "h1", 42))]
+                .into_iter()
+                .collect(),
+        };
+        let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
+        let changes = reconcile(&p, &n);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, ChangeKind::Move);
+        assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
+    }
+}
