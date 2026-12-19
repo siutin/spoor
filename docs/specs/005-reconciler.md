@@ -55,7 +55,7 @@ Moves before restores minimizes archive reads; quarantine first guarantees no ov
 
 ## Conflict policy matrix
 
-A conflict = the path where the plan wants desired content already holds *different* content (a local edit, or both-moved-and-edited). Policy set per-plan (`--conflict-policy`, default `keep-both`):
+A conflict = the path where the plan wants desired content already holds *different* content (a local edit, or both-moved-and-edited). Policy set per-plan (`--conflict-policy`); the default is **configurable** in `.cairn/config.toml` (`reconcile.conflict_policy`, factory default `keep-both`):
 
 | Policy | Behavior | Use when |
 |--------|----------|----------|

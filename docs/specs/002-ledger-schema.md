@@ -43,8 +43,8 @@ CREATE INDEX idx_entries_parent ON entries(path);
 Notes:
 
 - **Hardlinks**: each path gets its own row with `type='hardlink'` when another row shares `(dev,inode)`; content hashed once per inode per scan. The row still carries the hash so compare logic is uniform.
-- **Tombstones** (`present=0`) are kept for exactly one purpose: attributing moves across scans. Garbage-collected after `--keep-tombstones` window (default 90 days), since a move is attributed at scan time.
-- **`chunks`**: content-defined chunk hashes for files ≥ `cdc_min_size` (default 256 KiB). JSON array of `{ "hash": "<blake3 of chunk>", "len": <bytes> }` in order. Basis of move+edit similarity (spec 004). Stored in the ledger only; manifests include them optionally.
+- **Tombstones** (`present=0`) are kept for exactly one purpose: attributing moves across scans. Retention is **indefinite by default** (owner decision — ledger space is cheap, history is valuable); `cairn gc --tombstones-older-than <dur>` is available as an explicit opt-in cleanup.
+- **`chunks`**: tiered FastCDC chunk hashes for all files (tier table in spec 003/004). JSON array of `{ "hash": "<blake3 of chunk>", "len": <bytes> }` in order. Basis of move+edit similarity (spec 004).
 
 ## `scans`
 

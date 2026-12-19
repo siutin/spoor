@@ -48,7 +48,16 @@ If after steps 1–2 the best pairing still has multiple equally-good candidates
 
 ## Similarity scoring (step 4, locked decision #1)
 
-Both sides must have chunk maps (FastCDC: min 16 KiB / avg 64 KiB / max 256 KiB, see 003). Files smaller than 256 KiB carry a single implicit whole-file chunk — meaning small move+edit files will not fuzzy-match in v1; this is an accepted limitation, documented, with `chunks-all` stamping as the opt-in escape hatch.
+Both sides must have chunk maps. Chunking is **tiered FastCDC** — parameters scale with file size so small files still yield multiple chunks and remain fuzzy-matchable:
+
+| Tier | File size | min | avg | max | Typical outcome |
+|------|-----------|-----|-----|-----|-----------------|
+| S | < 1 MiB | 512 B | 2 KiB | 8 KiB | 50 KiB file → ~25 chunks |
+| L | ≥ 1 MiB | 16 KiB | 64 KiB | 256 KiB | 1 GB file → ~16k chunks |
+
+Tier selection is a pure function of file size, so identical content chunks identically everywhere; no per-entry parameter records needed. Known edge case: an edit that pushes a file across the 1 MiB tier boundary causes re-chunking at different granularity and similarity collapses toward zero — accepted, since large-size-change moves are inherently ambiguous with rewrite-and-replace.
+
+Because chunk maps now cover all sizes, the similar-match filter window widens: candidate pairs require size ratio within [1/1.5, 1.5] **or** absolute size delta ≤ 64 KiB (small-file edits change proportionally more).
 
 ```
 similarity(A, B) = shared_bytes / max(bytes_A, bytes_B)

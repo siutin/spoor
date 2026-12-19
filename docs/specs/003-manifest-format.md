@@ -20,7 +20,10 @@ The manifest is the contract. The contents are optional (`cairn stamp --manifest
   "tool": { "name": "cairn", "version": "0.1.0" },
   "created_at": "2026-12-19T08:00:00Z",
   "hash_algo": "blake3",
-  "cdc": { "algo": "fastcdc", "min": 16384, "avg": 65536, "max": 262144 },
+  "cdc": { "algo": "fastcdc", "tiers": [
+    { "max_file_size": 1048575,  "min": 512,   "avg": 2048,  "max": 8192 },
+    { "max_file_size": null,     "min": 16384, "avg": 65536, "max": 262144 }
+  ] },
   "root": { "label": "photos-archive", "note": null },
   "entries": [
     {
@@ -60,8 +63,8 @@ The manifest is the contract. The contents are optional (`cairn stamp --manifest
 Field rules:
 
 - `entries` is sorted by `path` bytewise — manifests are deterministic and diffable as text.
-- `mode` is decimal unix permission bits (420 = 0644). `uid/gid` are **omitted** deliberately: snapshots cross machines and users; ownership is ledger-internal metadata, not portable identity.
-- `chunks` included for files ≥ 256 KiB by default (`--no-chunks` to strip, `--chunks-all` to include for all files). Required on at least one side for move+edit similarity; compare degrades gracefully to exact-only matching when absent.
+- `mode` is decimal unix permission bits (420 = 0644). `uid`/`gid` **are included** (owner decision: single-operator workflows dominate; consumers on foreign machines may ignore them). Reconcile applies ownership only when running as root / matching user, otherwise skips with a note.
+- `chunks` included for **all files** by default — tiered CDC keeps the cost small (a 50 KiB file yields ~25 chunks ≈ 1 KB of JSON; tiny files are single-chunk and free). `--no-chunks` strips them for minimal manifests. Required on at least one side for move+edit similarity; compare degrades gracefully to exact-only matching when absent. Chunking is a pure function of (content, tier table) — tiers are selected by file size, so identical content always chunks identically on both sides without per-entry parameter records.
 - `hardlink` entries carry hash/size but no inode — inode identity does not survive archive extraction; on ingest, hardlink rows are re-linked by matching `(hash,size)` groups *within the same manifest*.
 - `symlink.link_target` is verbatim; dangling links are legal.
 - Unknown top-level keys must be ignored (forward compatibility); unknown `format`/`version` is a hard error.
