@@ -526,7 +526,9 @@ pub fn cmd_status(root: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i
             eprintln!("warning: {w}");
         }
     }
-    let changes = crate::reconcile_scan::reconcile(&prev, &out.state);
+    let watch = ledger.pending_watch_moves()?;
+    let forced = crate::reconcile_scan::compose_watch_pairs(&watch, &out.state);
+    let changes = crate::reconcile_scan::reconcile_watch(&prev, &out.state, &forced);
     let summary = crate::reconcile_scan::summarize(&changes);
     if json {
         println!(

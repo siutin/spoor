@@ -169,6 +169,26 @@ pub enum Commands {
         force: bool,
     },
 
+    /// Record exact move pairs + change hints via inotify (P4).
+    /// Scan remains authoritative; watch only refines attribution.
+    Watch {
+        /// Run in the background (.cairn/watch.pid, log .cairn/watch.log).
+        #[arg(long)]
+        daemon: bool,
+        /// Stop the running watcher.
+        #[arg(long)]
+        stop: bool,
+        /// Report watcher status (exit 1 when not running).
+        #[arg(long)]
+        status: bool,
+        /// Cookie-pairing window in milliseconds.
+        #[arg(long, value_name = "MS", default_value = "100", hide = true)]
+        debounce_ms: u64,
+        /// Internal: daemon child entry point.
+        #[arg(long, hide = true)]
+        daemon_child: bool,
+    },
+
     /// Print shell completions on stdout.
     Completion {
         /// bash | zsh | fish | elvish | powershell

@@ -8,19 +8,25 @@ use ignore::WalkBuilder;
 
 use crate::error::{Error, Result};
 
-/// Build a sequential walker over `root` honouring `globs`
-/// (gitignore-style) and always pruning `.cairn` directories.
-///
-/// Hidden files are included; `.gitignore` files are NOT honoured —
-/// the ledger records everything except explicit config globs.
-pub fn build_walker(root: &Path, globs: &[String]) -> Result<ignore::Walk> {
+/// Compile `globs` (gitignore-style) into a matcher anchored at `root`.
+/// Shared by the scan walker and the watcher's event filter.
+pub fn build_matcher(root: &Path, globs: &[String]) -> Result<ignore::gitignore::Gitignore> {
     let mut gb = GitignoreBuilder::new(root);
     for g in globs {
         if let Some(err) = gb.add(g) {
             return Err(Error::usage(format!("bad ignore glob {g:?}: {err}")));
         }
     }
-    let matcher = gb.build().map_err(|e| Error::usage(format!("ignore globs: {e}")))?;
+    gb.build().map_err(|e| Error::usage(format!("ignore globs: {e}")))
+}
+
+/// Build a sequential walker over `root` honouring `globs`
+/// (gitignore-style) and always pruning `.cairn` directories.
+///
+/// Hidden files are included; `.gitignore` files are NOT honoured —
+/// the ledger records everything except explicit config globs.
+pub fn build_walker(root: &Path, globs: &[String]) -> Result<ignore::Walk> {
+    let matcher = build_matcher(root, globs)?;
     let root_buf: PathBuf = root.to_path_buf();
     let mut wb = WalkBuilder::new(root);
     wb.hidden(false)

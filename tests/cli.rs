@@ -105,12 +105,14 @@ fn root_walk_up() {
 }
 
 #[test]
-fn no_p4_commands_exist() {
-    // watch must NOT exist in P3 — not even a stub.
+fn all_spec_commands_exist() {
+    // P4 is the final phase: every spec 001 subcommand must be present.
     let tmp = tempfile::tempdir().unwrap();
-    let cmd = "watch";
-    let (code, _o, _e) = cairn(tmp.path(), &[cmd]);
-    assert_eq!(code, 2, "{cmd} should not exist");
     let (_c, out, _e) = cairn(tmp.path(), &["--help"]);
-    assert!(!out.contains(cmd), "{cmd} must not appear in help");
+    for cmd in [
+        "init", "scan", "status", "log", "gc", "stamp", "manifest", "verify",
+        "compare", "plan", "apply", "rollback", "watch", "completion",
+    ] {
+        assert!(out.contains(cmd), "{cmd} missing from --help");
+    }
 }

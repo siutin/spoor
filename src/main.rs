@@ -21,6 +21,8 @@ mod scan;
 mod source;
 mod stamp;
 mod verify;
+mod watch;
+mod watchd;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -167,6 +169,24 @@ fn run(cli: &cli::Cli) -> Result<i32> {
         cli::Commands::Rollback { journal, force } => {
             let root = resolve_root(cli.root.as_deref())?;
             rollback::cmd_rollback(&root, journal, *force, cli.json)
+        }
+        cli::Commands::Watch {
+            daemon,
+            stop,
+            status,
+            debounce_ms,
+            daemon_child,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            watch::cmd_watch(
+                &root,
+                *daemon && !*daemon_child,
+                *stop,
+                *status,
+                *debounce_ms,
+                cli.json,
+                cli.quiet,
+            )
         }
         cli::Commands::Completion { shell } => {
             let mut cmd = cli::Cli::command();
