@@ -1,0 +1,650 @@
+//! SQLite ledger: open/migrate; entries/scans/events CRUD (spec 002).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::{Error, Result};
+use crate::reconcile_scan::{Change, ChangeKind};
+use crate::scan::{Entry, EntryType, TreeState};
+
+pub const CAIRN_DIR: &str = ".cairn";
+pub const LEDGER_FILE: &str = "ledger.sqlite";
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE entries (
+  id           INTEGER PRIMARY KEY,
+  path         TEXT NOT NULL UNIQUE,
+  type         TEXT NOT NULL CHECK (type IN ('file','dir','symlink','hardlink')),
+  hash         TEXT,
+  size         INTEGER,
+  mode         INTEGER NOT NULL,
+  uid          INTEGER NOT NULL,
+  gid          INTEGER NOT NULL,
+  mtime        REAL NOT NULL,
+  inode        INTEGER,
+  dev          INTEGER,
+  nlink        INTEGER,
+  link_target  TEXT,
+  xattrs       TEXT,
+  chunks       TEXT,
+  first_seen   INTEGER NOT NULL REFERENCES scans(id),
+  last_seen    INTEGER NOT NULL REFERENCES scans(id),
+  present      INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX idx_entries_hash   ON entries(hash)   WHERE present = 1;
+CREATE INDEX idx_entries_inode  ON entries(dev, inode) WHERE present = 1;
+CREATE INDEX idx_entries_parent ON entries(path);
+
+CREATE TABLE scans (
+  id          INTEGER PRIMARY KEY,
+  started_at  REAL NOT NULL,
+  finished_at REAL,
+  trigger     TEXT NOT NULL,
+  files       INTEGER,
+  dirs        INTEGER,
+  bytes       INTEGER,
+  status      TEXT NOT NULL
+);
+
+CREATE TABLE events (
+  id         INTEGER PRIMARY KEY,
+  scan_id    INTEGER REFERENCES scans(id),
+  ts         REAL NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN
+    ('create','delete','move','modify','meta','link')),
+  path       TEXT NOT NULL,
+  old_path   TEXT,
+  hash       TEXT,
+  detail     TEXT,
+  source     TEXT NOT NULL
+);
+CREATE INDEX idx_events_path ON events(path);
+CREATE INDEX idx_events_ts   ON events(ts);
+"#;
+
+pub struct Ledger {
+    conn: Connection,
+    #[allow(dead_code)]
+    root: PathBuf,
+}
+
+/// Previous ledger state for reconciliation.
+pub struct PrevState {
+    /// present = 1 rows, keyed by path.
+    pub present: BTreeMap<String, Entry>,
+    /// present = 0 tombstones, keyed by path (move attribution sources).
+    pub tombstones: BTreeMap<String, Entry>,
+}
+
+/// A row from the `events` table.
+pub struct EventRow {
+    pub id: i64,
+    pub scan_id: Option<i64>,
+    pub ts: f64,
+    pub kind: String,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub hash: Option<String>,
+    pub detail: Option<String>,
+    pub source: String,
+}
+
+fn now_f64() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as f64 + d.subsec_nanos() as f64 * 1e-9)
+        .unwrap_or(0.0)
+}
+
+fn ledger_path(root: &Path) -> PathBuf {
+    root.join(CAIRN_DIR).join(LEDGER_FILE)
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(())
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(Error::Ledger(format!(
+            "ledger schema version {version} is newer than this cairn supports \
+             ({SCHEMA_VERSION}); upgrade cairn"
+        )));
+    }
+    if version == 0 {
+        conn.execute_batch("BEGIN;")?;
+        let res = (|| -> Result<()> {
+            conn.execute_batch(SCHEMA_V1)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES
+                 ('schema_version','1'),
+                 ('hash_algo','blake3'),
+                 ('cairn_version', ?1),
+                 ('root_created_at', ?2)",
+                params![env!("CARGO_PKG_VERSION"), now_f64().to_string()],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    // Sanity: a valid ledger must answer the meta table.
+    let sv: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if sv.as_deref() != Some("1") {
+        return Err(Error::Ledger(
+            "ledger is corrupt or not a cairn ledger (meta.schema_version missing); \
+             recover with `cairn scan --rebuild` (loses event history)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+impl Ledger {
+    /// Open an existing ledger. Missing file is a usage error; a file that
+    /// exists but is not a cairn ledger is a hard (exit 3) corruption error.
+    pub fn open(root: &Path) -> Result<Ledger> {
+        let path = ledger_path(root);
+        if !path.exists() {
+            return Err(Error::usage(format!(
+                "not a cairn root: {} has no .cairn/ledger.sqlite (run `cairn init`)",
+                root.display()
+            )));
+        }
+        let conn = Connection::open(&path)?;
+        configure(&conn)?;
+        migrate(&conn)?;
+        Ok(Ledger {
+            conn,
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Create a fresh ledger inside an existing `.cairn/` directory.
+    /// Refuses to silently recreate over an existing healthy ledger.
+    pub fn create(root: &Path) -> Result<Ledger> {
+        let path = ledger_path(root);
+        if path.exists() {
+            let conn = Connection::open(&path)?;
+            configure(&conn)?;
+            migrate(&conn)?; // validates; errors on corrupt
+            return Ok(Ledger {
+                conn,
+                root: root.to_path_buf(),
+            });
+        }
+        let conn = Connection::open(&path)?;
+        configure(&conn)?;
+        migrate(&conn)?;
+        Ok(Ledger {
+            conn,
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Insert a `scans` row with status 'running'; returns its id.
+    pub fn begin_scan(&self, trigger: &str) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO scans(started_at, trigger, status) VALUES (?1, ?2, 'running')",
+            params![now_f64(), trigger],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn finish_scan(&self, id: i64, files: i64, dirs: i64, bytes: i64, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE scans SET finished_at=?1, files=?2, dirs=?3, bytes=?4, status=?5 WHERE id=?6",
+            params![now_f64(), files, dirs, bytes, status, id],
+        )?;
+        Ok(())
+    }
+
+    /// Load the full current state (present rows + tombstones).
+    pub fn load_entries(&self) -> Result<PrevState> {
+        let mut st = self.conn.prepare(
+            "SELECT path,type,hash,size,mode,uid,gid,mtime,inode,dev,nlink,link_target,xattrs,chunks,present
+             FROM entries ORDER BY path",
+        )?;
+        let rows = st.query_map([], row_to_entry)?;
+        let mut present = BTreeMap::new();
+        let mut tombstones = BTreeMap::new();
+        for r in rows {
+            let (e, is_present) = r?;
+            if is_present {
+                present.insert(e.path.clone(), e);
+            } else {
+                tombstones.insert(e.path.clone(), e);
+            }
+        }
+        Ok(PrevState { present, tombstones })
+    }
+
+    /// Load only the present state as a `TreeState` (manifest/stamp use).
+    pub fn load_tree(&self) -> Result<TreeState> {
+        let prev = self.load_entries()?;
+        Ok(TreeState {
+            entries: prev.present,
+        })
+    }
+
+    /// Reconcile a fresh scan against the ledger, apply all entry updates and
+    /// append the attributed events — in one transaction.
+    /// Returns the changes (for reporting).
+    pub fn apply_scan(
+        &self,
+        new: &TreeState,
+        scan_id: i64,
+        source: &str,
+    ) -> Result<Vec<Change>> {
+        let prev = self.load_entries()?;
+        let changes = crate::reconcile_scan::reconcile(&prev, new);
+        let ts = now_f64();
+        let tx = self.conn.unchecked_transaction()?;
+
+        // Moves first, via a temp path namespace so chains/cycles
+        // (a->b, b->c) cannot collide on the UNIQUE(path) constraint.
+        let mut moved_sources: Vec<(String, String)> = Vec::new(); // (from, temp)
+        for c in &changes {
+            if c.kind == ChangeKind::Move {
+                let from = c.old_path.as_ref().unwrap();
+                let tmp = format!(" cairn-move-{from}");
+                tx.execute(
+                    "DELETE FROM entries WHERE path=?1 AND present=0",
+                    params![&c.path],
+                )?;
+                tx.execute(
+                    "UPDATE entries SET path=?1 WHERE path=?2",
+                    params![tmp, from],
+                )?;
+                moved_sources.push((c.path.clone(), tmp));
+            }
+        }
+        for c in &changes {
+            if c.kind == ChangeKind::Move {
+                let (_, tmp) = moved_sources
+                    .iter()
+                    .find(|(dst, _)| *dst == c.path)
+                    .unwrap();
+                update_entry_row(&tx, tmp, &c.entry, scan_id, true)?;
+                tx.execute(
+                    "UPDATE entries SET path=?1 WHERE path=?2",
+                    params![c.path, tmp],
+                )?;
+            }
+        }
+
+        for c in &changes {
+            match c.kind {
+                ChangeKind::Move => {} // applied above
+                ChangeKind::Create | ChangeKind::TypeChange => {
+                    // Revive a tombstone row at this path in place, else insert.
+                    update_entry_row(&tx, &c.path, &c.entry, scan_id, true)?;
+                }
+                ChangeKind::Modify | ChangeKind::Meta | ChangeKind::Link => {
+                    update_entry_row(&tx, &c.path, &c.entry, scan_id, true)?;
+                }
+                ChangeKind::Delete => {
+                    tx.execute(
+                        "UPDATE entries SET present=0 WHERE path=?1",
+                        params![c.path],
+                    )?;
+                }
+            }
+        }
+        // Every surviving present row was observed this scan.
+        tx.execute(
+            "UPDATE entries SET last_seen=?1 WHERE present=1",
+            params![scan_id],
+        )?;
+
+        for c in &changes {
+            for ev in c.events() {
+                tx.execute(
+                    "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        scan_id,
+                        ts,
+                        ev.0,
+                        ev.1,
+                        ev.2,
+                        ev.3,
+                        serde_json::to_string(&ev.4)?,
+                        source
+                    ],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    /// Event history, oldest first, optionally filtered.
+    pub fn query_events(
+        &self,
+        since: Option<f64>,
+        path_prefix: Option<&str>,
+    ) -> Result<Vec<EventRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id,scan_id,ts,kind,path,old_path,hash,detail,source
+             FROM events WHERE (?1 IS NULL OR ts >= ?1) ORDER BY id",
+        )?;
+        let rows = st.query_map(params![since], |r| {
+            Ok(EventRow {
+                id: r.get(0)?,
+                scan_id: r.get(1)?,
+                ts: r.get(2)?,
+                kind: r.get(3)?,
+                path: r.get(4)?,
+                old_path: r.get(5)?,
+                hash: r.get(6)?,
+                detail: r.get(7)?,
+                source: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let e = r?;
+            if let Some(p) = path_prefix {
+                let p = p.trim_end_matches('/');
+                let hit = e.path == p
+                    || e.path.starts_with(&format!("{p}/"))
+                    || e.old_path.as_deref().is_some_and(|o| {
+                        o == p || o.starts_with(&format!("{p}/"))
+                    });
+                if !hit {
+                    continue;
+                }
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+
+    /// Delete tombstoned entries whose tombstone predates `cutoff` (epoch secs).
+    /// A row's tombstone time is the latest 'delete' event at its path
+    /// (moves rename the row, so only deletes produce tombstones); fallback is
+    /// the finish time of the entry's last_seen scan.
+    pub fn gc_tombstones(&self, cutoff: f64) -> Result<u64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut st = tx
+            .prepare("SELECT path, last_seen FROM entries WHERE present=0")?;
+        let rows: Vec<(String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(st);
+        let mut removed = 0u64;
+        for (path, last_seen) in rows {
+            let tomb_ts: Option<f64> = tx
+                .query_row(
+                    "SELECT MAX(ts) FROM events WHERE kind='delete' AND path=?1",
+                    params![path],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+                .or_else(|| {
+                    tx.query_row(
+                        "SELECT COALESCE(finished_at, started_at) FROM scans WHERE id=?1",
+                        params![last_seen],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                });
+            if tomb_ts.is_some_and(|t| t < cutoff) {
+                tx.execute("DELETE FROM entries WHERE path=?1 AND present=0", params![path])?;
+                removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+
+fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<(Entry, bool)> {
+    let xattrs_json: Option<String> = r.get(12)?;
+    let chunks_json: Option<String> = r.get(13)?;
+    let present: i64 = r.get(14)?;
+    Ok((
+        Entry {
+            path: r.get(0)?,
+            etype: EntryType::parse(&r.get::<_, String>(1)?).unwrap_or(EntryType::File),
+            hash: r.get(2)?,
+            size: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+            mode: r.get::<_, i64>(4)? as u32,
+            uid: r.get::<_, i64>(5)? as u32,
+            gid: r.get::<_, i64>(6)? as u32,
+            mtime: r.get(7)?,
+            inode: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+            dev: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+            nlink: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+            link_target: r.get(11)?,
+            xattrs: xattrs_json
+                .and_then(|s| serde_json::from_str(&s).ok()),
+            chunks: chunks_json
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        },
+        present != 0,
+    ))
+}
+
+/// INSERT or REPLACE-style upsert by path: updates all content fields,
+/// `present`, and `last_seen`; `first_seen` is set on insert and left alone
+/// on update.
+fn update_entry_row(
+    tx: &rusqlite::Transaction,
+    path: &str,
+    e: &Entry,
+    scan_id: i64,
+    present: bool,
+) -> Result<()> {
+    let xattrs = e.xattrs.as_ref().map(serde_json::to_string).transpose()?;
+    let chunks = e.chunks.as_ref().map(serde_json::to_string).transpose()?;
+    tx.execute(
+        "INSERT INTO entries
+         (path,type,hash,size,mode,uid,gid,mtime,inode,dev,nlink,link_target,xattrs,chunks,first_seen,last_seen,present)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?15,?16)
+         ON CONFLICT(path) DO UPDATE SET
+           type=excluded.type, hash=excluded.hash, size=excluded.size,
+           mode=excluded.mode, uid=excluded.uid, gid=excluded.gid,
+           mtime=excluded.mtime, inode=excluded.inode, dev=excluded.dev,
+           nlink=excluded.nlink, link_target=excluded.link_target,
+           xattrs=excluded.xattrs, chunks=excluded.chunks,
+           last_seen=excluded.last_seen, present=excluded.present",
+        params![
+            path,
+            e.etype.as_str(),
+            e.hash,
+            e.size.map(|v| v as i64),
+            e.mode as i64,
+            e.uid as i64,
+            e.gid as i64,
+            e.mtime,
+            e.inode.map(|v| v as i64),
+            e.dev.map(|v| v as i64),
+            e.nlink.map(|v| v as i64),
+            e.link_target,
+            xattrs,
+            chunks,
+            scan_id,
+            present as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------- `log` and `gc` command bodies ----------
+
+/// `cairn log [--since <ts>] [--path <prefix>] [--json]`
+pub fn cmd_log(
+    root: &Path,
+    since: Option<&str>,
+    path_prefix: Option<&str>,
+    json: bool,
+) -> Result<i32> {
+    let ledger = Ledger::open(root)?;
+    let since_ts = match since {
+        Some(s) => Some(parse_since(s)?),
+        None => None,
+    };
+    let events = ledger.query_events(since_ts, path_prefix)?;
+    if json {
+        let arr: Vec<serde_json::Value> = events
+            .iter()
+            .map(|e| {
+                serde_json::json!({
+                    "id": e.id,
+                    "scan_id": e.scan_id,
+                    "ts": e.ts,
+                    "kind": e.kind,
+                    "path": e.path,
+                    "old_path": e.old_path,
+                    "hash": e.hash,
+                    "detail": e.detail,
+                    "source": e.source,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&arr)?);
+    } else {
+        for e in &events {
+            let when = chrono::DateTime::from_timestamp(e.ts as i64, 0)
+                .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| format!("{}", e.ts));
+            let mut line = format!("{when}  {:<7} {}", e.kind, e.path);
+            if let Some(old) = &e.old_path {
+                line.push_str(&format!(" (from {old})"));
+            }
+            if let Some(sid) = e.scan_id {
+                line.push_str(&format!("  [scan {sid}]"));
+            }
+            if e.source != "scan" {
+                line.push_str(&format!("  [{}]", e.source));
+            }
+            println!("{line}");
+        }
+        println!("{} event(s)", events.len());
+    }
+    Ok(0)
+}
+
+fn parse_since(s: &str) -> Result<f64> {
+    if let Ok(v) = s.parse::<f64>() {
+        return Ok(v);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.timestamp() as f64 + dt.timestamp_subsec_nanos() as f64 * 1e-9);
+    }
+    Err(Error::usage(format!(
+        "--since: expected epoch seconds or RFC3339 timestamp, got {s:?}"
+    )))
+}
+
+/// `cairn gc [--tombstones-older-than <dur>]`
+pub fn cmd_gc(root: &Path, older_than: Option<&str>, json: bool) -> Result<i32> {
+    let Some(dur) = older_than else {
+        // Retention is indefinite; gc is always opt-in.
+        println!("nothing to do (retention is indefinite; pass --tombstones-older-than <dur>)");
+        return Ok(0);
+    };
+    let secs = parse_duration(dur)?;
+    let cutoff = now_f64() - secs;
+    let ledger = Ledger::open(root)?;
+    let removed = ledger.gc_tombstones(cutoff)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({"tombstones_removed": removed}))?
+        );
+    } else {
+        println!("removed {removed} tombstoned entr{} older than {dur}", if removed == 1 { "y" } else { "ies" });
+    }
+    Ok(0)
+}
+
+/// Parse durations like `30d`, `12h`, `90m`, `45s`, `2w`, compounds like `1d12h`.
+fn parse_duration(s: &str) -> Result<f64> {
+    let mut total = 0f64;
+    let mut num = String::new();
+    let mut any = false;
+    for c in s.trim().chars() {
+        if c.is_ascii_digit() || c == '.' {
+            num.push(c);
+            continue;
+        }
+        let mult = match c {
+            's' => 1.0,
+            'm' => 60.0,
+            'h' => 3600.0,
+            'd' => 86400.0,
+            'w' => 604800.0,
+            _ => {
+                return Err(Error::usage(format!(
+                    "bad duration {s:?} (units: s,m,h,d,w — e.g. 30d, 12h, 1d12h)"
+                )))
+            }
+        };
+        let v: f64 = num.parse().map_err(|_| {
+            Error::usage(format!("bad duration {s:?} (units: s,m,h,d,w — e.g. 30d)"))
+        })?;
+        total += v * mult;
+        num.clear();
+        any = true;
+    }
+    if !any || !num.is_empty() {
+        return Err(Error::usage(format!(
+            "bad duration {s:?} (units: s,m,h,d,w — e.g. 30d, 12h, 1d12h)"
+        )));
+    }
+    Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_parse() {
+        assert_eq!(parse_duration("30d").unwrap(), 30.0 * 86400.0);
+        assert_eq!(parse_duration("12h").unwrap(), 43200.0);
+        assert_eq!(parse_duration("1d12h").unwrap(), 86400.0 + 43200.0);
+        assert_eq!(parse_duration("90m").unwrap(), 5400.0);
+        assert!(parse_duration("10x").is_err());
+        assert!(parse_duration("d").is_err());
+        assert!(parse_duration("10").is_err());
+    }
+
+    #[test]
+    fn b64() {
+        assert_eq!(crate::scan::b64_encode(b"hello"), "aGVsbG8=");
+        assert_eq!(crate::scan::b64_encode(b"he"), "aGU=");
+        assert_eq!(crate::scan::b64_encode(b"h"), "aA==");
+        assert_eq!(crate::scan::b64_encode(b""), "");
+    }
+}

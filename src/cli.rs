@@ -1,0 +1,124 @@
+//! clap command/flag definitions (spec 001).
+
+use std::path::PathBuf;
+
+use clap::{ArgGroup, Parser, Subcommand};
+
+use crate::stamp::StampFormat;
+
+#[derive(Parser)]
+#[command(
+    name = "cairn",
+    version,
+    about = "Content-addressed directory ledger — hash is identity, path is a time-varying attribute"
+)]
+pub struct Cli {
+    /// Tree root (default: cwd, walked up to nearest `.cairn/`).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+
+    /// Machine-readable JSON on stdout; human log on stderr.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// Errors only.
+    #[arg(long, global = true)]
+    pub quiet: bool,
+
+    /// Hashing parallelism (default: num cpus).
+    #[arg(long, global = true, value_name = "N")]
+    pub jobs: Option<usize>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Create `.cairn/` in [path] (default cwd) and run the initial scan.
+    Init {
+        path: Option<PathBuf>,
+        /// Re-initialize, preserving journal/ and quarantine/.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Full scan: rehash every file, update the ledger, append events.
+    Scan {
+        /// Exit 1 when any change was detected (for scripting).
+        #[arg(long)]
+        exit_code: bool,
+        /// Rebuild the ledger from scratch (loses event history).
+        #[arg(long)]
+        rebuild: bool,
+    },
+
+    /// Read-only diff of the live tree against the ledger.
+    /// Exit 1 when differences are found.
+    Status,
+
+    /// Event history from the ledger.
+    Log {
+        /// Only events at/after this time (epoch seconds or RFC3339).
+        #[arg(long, value_name = "TS")]
+        since: Option<String>,
+        /// Only events under this path prefix.
+        #[arg(long, value_name = "PREFIX")]
+        path: Option<String>,
+    },
+
+    /// Garbage-collect tombstoned entries (always opt-in).
+    Gc {
+        /// Remove tombstones older than this duration (e.g. 30d, 12h, 1d12h).
+        #[arg(long, value_name = "DUR")]
+        tombstones_older_than: Option<String>,
+    },
+
+    /// Export the current ledger state as a snapshot bundle with embedded
+    /// manifest.json.
+    #[command(group = ArgGroup::new("content_mode").args(["include_content", "manifest_only"]))]
+    Stamp {
+        /// Output bundle path (`.cairn.tar.zst`, `.zip`, or manifest file).
+        output: PathBuf,
+        /// Bundle format.
+        #[arg(long, value_enum, default_value_t = StampFormat::TarZst)]
+        format: StampFormat,
+        /// Include file contents (default).
+        #[arg(long)]
+        include_content: bool,
+        /// Write a bare manifest.json (compare-only, no contents).
+        #[arg(long)]
+        manifest_only: bool,
+        /// Omit FastCDC chunk maps from the manifest.
+        #[arg(long)]
+        no_chunks: bool,
+        /// Root label recorded in the manifest.
+        #[arg(long)]
+        label: Option<String>,
+    },
+
+    /// Emit the current ledger state as manifest.json (stdout or -o file).
+    Manifest {
+        /// Write to file instead of stdout.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        no_chunks: bool,
+        /// Root label recorded in the manifest.
+        #[arg(long)]
+        label: Option<String>,
+    },
+
+    /// Rehash tree/archive contents and check against its manifest.
+    /// Reports per-entry OK/HASH_MISMATCH/MISSING/EXTRA; exit 1 on failure.
+    Verify {
+        /// dir | archive file | manifest.json | ledger:<path>
+        source: String,
+    },
+
+    /// Print shell completions on stdout.
+    Completion {
+        /// bash | zsh | fish | elvish | powershell
+        shell: clap_complete::Shell,
+    },
+}
