@@ -76,6 +76,7 @@ Directories have no content identity; their moves are inferred:
 For each source dir `D` with ≥1 descendant file: if **all** file moves out of `D` land in a single target dir `E` **preserving relative sub-paths**, and ≥ 80% of `D`'s descendant files move coherently to `E`, then:
 
 - the individual file moves collapse into one `MOVED` record for `D → E` with `files: N` in the report
+- the aggregated dir move **subsumes the directories' own `GONE`/`INTRODUCED` records** — reporting both the move and the dir-level absence/presence would be double-counting (locked in P2 implementation)
 - non-coherent stragglers (the other ≤20%) remain individual `MOVED`/`MOVED_MODIFIED` lines
 - empty dirs: a dir that exists on both sides is `UNCHANGED`/`GONE`/`INTRODUCED` by path alone — there is nothing more to say about an empty dir
 
