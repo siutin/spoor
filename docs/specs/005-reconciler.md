@@ -40,12 +40,18 @@ Internally: compare(target-as-baseline, desired-as-target), then translate bucke
 1. `QUARANTINE` — get unmapped/conflicting content out of the way first (nothing is overwritten later)
 2. `MKDIR` — create needed directory skeleton
 3. `MOVE` — relocate what already exists (cheapest, content-preserving)
-4. `COPY` — dedup reuse from in-tree duplicates
-5. `RESTORE` — pull remaining content from the snapshot archive
-6. `RELINK`, `SET_META` — metadata convergence
-7. `PRUNE_EMPTY_DIR` — last, and re-checked empty at execution time
+4. `PRUNE_EMPTY_DIR` *(blocking subset)* — prunes whose paths are needed by later non-dir ops must happen here: moves must first vacate their members, and the path must be free before a file/link op can claim it
+5. `COPY` — dedup reuse from in-tree duplicates; sources resolved **through the move map** (incl. dir prefixes), since earlier MOVEs may have relocated the duplicate
+6. `RESTORE` — pull remaining content from the snapshot archive; `link:` restores sort last within this group (their targets must exist first)
+7. `PRUNE_EMPTY_DIR` *(remaining)* — re-checked empty at execution time
+8. `SET_META` for directories — final group, after all prunes: file operations inside a dir bump its mtime, so dir metadata stamped earlier would be silently undone. File `SET_META`/`RELINK` happen in group 5–6 position.
 
 Moves before restores minimizes archive reads; quarantine first guarantees no overwrite ever happens.
+
+Additional locked refinements from P3 implementation:
+
+- `CONFLICT` is a **marker op** in the plan — it carries the resolution decision but expands into concrete quarantine/restore/copy ops at generation time, keeping the executor simple and the journal concrete.
+- Rollback mirrors the same grouping in reverse: dir metadata inverses replay after everything else.
 
 ## Content sources for RESTORE/COPY, in priority order
 
