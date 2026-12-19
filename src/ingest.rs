@@ -132,6 +132,12 @@ pub fn ingest(path: &Path, kind: ArchiveKind) -> Result<ParsedManifest> {
     manifest::parse(&text)
 }
 
+/// The extracted-content dir of an ingested archive (after `ingest` ran).
+/// Used by the reconciler to read desired files directly.
+pub fn content_dir(path: &Path) -> Result<PathBuf> {
+    Ok(ingest_cache_dir().join(archive_key(path)?).join("content"))
+}
+
 /// BLAKE3 hex of the archive file itself — the cache key.
 fn archive_key(path: &Path) -> Result<String> {
     let mut h = blake3::Hasher::new();
