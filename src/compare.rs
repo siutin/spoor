@@ -570,20 +570,26 @@ fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
         if (coherent as u64) * 5 < n_desc * 4 {
             continue;
         }
-        // Consume the coherent file records; emit one dir record.
+        // Consume the coherent file records plus the now-redundant
+        // GONE(D)/INTRODUCED(E) dir records — the aggregate MOVED D→E is
+        // that dir pair's whole disposition. Stragglers stay individual.
         let e_prefix = format!("{e_dir}/");
         let mut consumed = 0u64;
         entries.retain(|r| {
-            let keep = !(is_file_move(&r)
+            let is_coherent = is_file_move(&r)
                 && r.from.as_deref().is_some_and(|f| {
                     f.strip_prefix(&prefix).is_some_and(|rel| {
                         r.to.as_deref() == Some(&format!("{e_prefix}{rel}"))
                     })
-                }));
-            if !keep {
+                });
+            if is_coherent {
                 consumed += 1;
+                return false;
             }
-            keep
+            !(r.etype == EntryType::Dir
+                && ((r.bucket == Bucket::Gone && r.path.as_deref() == Some(d))
+                    || (r.bucket == Bucket::Introduced
+                        && r.path.as_deref() == Some(e_dir.as_str()))))
         });
         entries.push(CmpEntry {
             bucket: Bucket::Moved,
