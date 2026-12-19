@@ -1,6 +1,7 @@
 //! cairn — content-addressed directory ledger.
 //! main.rs is clap wiring only; logic lives in the modules.
 
+mod apply;
 mod cli;
 mod compare;
 mod config;
@@ -8,10 +9,14 @@ mod error;
 mod hash;
 mod ignore;
 mod ingest;
+mod journal;
 mod ledger;
 mod manifest;
+mod plan;
+mod quarantine;
 mod reconcile_scan;
 mod report;
+mod rollback;
 mod scan;
 mod source;
 mod stamp;
@@ -127,6 +132,41 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                     json: cli.json,
                 },
             )
+        }
+        cli::Commands::Plan {
+            target,
+            to,
+            output,
+            conflict_policy,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            plan::cmd_plan(
+                &root,
+                target,
+                to,
+                output.as_deref(),
+                &plan::PlanCmdOpts {
+                    conflict_policy: conflict_policy.clone(),
+                    jobs,
+                    json: cli.json,
+                },
+            )
+        }
+        cli::Commands::Apply {
+            plan,
+            yes,
+            skip_blocked,
+        } => apply::cmd_apply(
+            plan,
+            &apply::ApplyOpts {
+                yes: *yes,
+                skip_blocked: *skip_blocked,
+                json: cli.json,
+            },
+        ),
+        cli::Commands::Rollback { journal, force } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            rollback::cmd_rollback(&root, journal, *force, cli.json)
         }
         cli::Commands::Completion { shell } => {
             let mut cmd = cli::Cli::command();

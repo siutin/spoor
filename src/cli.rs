@@ -131,6 +131,44 @@ pub enum Commands {
         similarity_threshold: Option<f64>,
     },
 
+    /// Generate a reconciliation plan converging <target-dir> toward the
+    /// desired source. Read-only; exit 1 when the plan is non-empty.
+    Plan {
+        /// Directory to converge (live tree).
+        target: PathBuf,
+        /// Desired state: dir | archive | manifest.json | ledger:<path>.
+        #[arg(long, value_name = "SOURCE")]
+        to: String,
+        /// Plan file output (default ./cairn-plan-<ts>.json).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Conflict policy (default: config reconcile.conflict_policy).
+        #[arg(long, value_name = "POLICY")]
+        conflict_policy: Option<String>,
+    },
+
+    /// Execute a plan file under the write-ahead journal.
+    /// Default is interactive: each op is printed and confirmed.
+    Apply {
+        /// Plan file produced by `cairn plan`.
+        plan: PathBuf,
+        /// Execute non-interactively.
+        #[arg(long)]
+        yes: bool,
+        /// Skip RESTORE ops with no content source (else apply refuses).
+        #[arg(long)]
+        skip_blocked: bool,
+    },
+
+    /// Replay the inverse ops of an apply journal, newest first.
+    Rollback {
+        /// Journal id (file stem in .cairn/journal/) or "latest".
+        journal: String,
+        /// Quarantine divergent files instead of refusing the rollback.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Print shell completions on stdout.
     Completion {
         /// bash | zsh | fish | elvish | powershell

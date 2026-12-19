@@ -105,15 +105,12 @@ fn root_walk_up() {
 }
 
 #[test]
-fn no_p3_commands_exist() {
-    // plan/apply/rollback/watch must NOT exist in P2 — not even stubs.
+fn no_p4_commands_exist() {
+    // watch must NOT exist in P3 — not even a stub.
     let tmp = tempfile::tempdir().unwrap();
-    for cmd in ["plan", "apply", "rollback", "watch"] {
-        let (code, _o, _e) = cairn(tmp.path(), &[cmd]);
-        assert_eq!(code, 2, "{cmd} should not exist");
-    }
+    let cmd = "watch";
+    let (code, _o, _e) = cairn(tmp.path(), &[cmd]);
+    assert_eq!(code, 2, "{cmd} should not exist");
     let (_c, out, _e) = cairn(tmp.path(), &["--help"]);
-    for cmd in ["plan", "apply", "rollback", "watch"] {
-        assert!(!out.contains(cmd), "{cmd} must not appear in help");
-    }
+    assert!(!out.contains(cmd), "{cmd} must not appear in help");
 }

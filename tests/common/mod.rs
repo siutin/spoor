@@ -21,6 +21,31 @@ pub fn cairn(dir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
+/// Run the cairn binary with piped stdin (interactive-mode tests).
+pub fn cairn_stdin(dir: &Path, args: &[&str], input: &str) -> (i32, String, String) {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn cairn");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().expect("wait cairn");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 /// Run cairn with --root pointing elsewhere (cwd-independent).
 pub fn cairn_at(root: &Path, args: &[&str]) -> (i32, String, String) {
     let mut full = vec!["--root"];
