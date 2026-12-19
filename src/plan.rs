@@ -331,6 +331,11 @@ struct Builder<'a> {
     restore: Vec<(String, Vec<Op>)>,
     meta: Vec<(String, Vec<Op>)>,
     prune: Vec<(String, Vec<Op>)>,
+    /// Directory meta stamps — emitted AFTER prunes because every child
+    /// mutation bumps the parent's mtime at exec time.
+    dir_meta: Vec<(String, Vec<Op>)>,
+    /// Desired-dir paths that need a `dir_meta` op (dedup set).
+    dir_meta_paths: BTreeSet<String>,
     desired_content: DesiredContent,
     n_blocked: u64,
 }
@@ -418,10 +423,37 @@ impl<'a> Builder<'a> {
         let _ = to;
         match &self.desired_content {
             DesiredContent::Tree => Ok(format!("tree:{}", de.path)),
-            DesiredContent::Archive => Ok(format!("member:{}", de.path)),
+            DesiredContent::Archive => {
+                // Hardlink entries carry no content member in the archive —
+                // link to the canonical desired File sharing the hash.
+                if de.etype == EntryType::Hardlink {
+                    return canonical_link(&self.desired.entries, de)
+                        .map(|c| format!("link:{c}"))
+                        .ok_or_else(|| "blocked:no-content-source".to_string());
+                }
+                Ok(format!("member:{}", de.path))
+            }
             DesiredContent::Unavailable => Err("blocked:no-content-source".to_string()),
         }
     }
+}
+
+/// Bytewise-first desired `File` entry sharing `de`'s hash — the canonical
+/// inode member for a desired hardlink path. Entries sharing the inode also
+/// share recorded meta (mode/uid/gid), so require those too when they
+/// disambiguate among same-hash candidates.
+fn canonical_link<'e>(entries: &'e BTreeMap<String, Entry>, de: &Entry) -> Option<&'e str> {
+    let files = |strict: bool| {
+        entries.values().filter(move |d| {
+            d.etype == EntryType::File
+                && d.hash == de.hash
+                && (!strict || (d.mode == de.mode && d.uid == de.uid && d.gid == de.gid))
+        })
+    };
+    files(true)
+        .map(|d| d.path.as_str())
+        .min()
+        .or_else(|| files(false).map(|d| d.path.as_str()).min())
 }
 
 /// The desired side's content supply during translation (mirrors
@@ -494,14 +526,18 @@ fn stable_dup_sources(
     map
 }
 
+/// Placeholder batch name stamped into quarantine dests during generation;
+/// replaced by `batch-<hash8>` of the finalized op list so that identical
+/// inputs produce byte-identical plans (spec: deterministic except ts).
+const BATCH_PLACEHOLDER: &str = "PENDINGBATCH";
+
 /// Translate `compare(baseline=target, target=desired)` into ordered ops.
-/// `batch` names the quarantine batch dir (e.g. the plan id).
+/// The quarantine batch name is derived deterministically from the ops.
 pub fn generate(
     baseline: &TreeState,
     desired: &DesiredSource,
     report: &[CmpEntry],
     policy: ConflictPolicy,
-    batch: &str,
 ) -> Vec<Op> {
     let content = match &desired.content {
         ContentSource::Tree => DesiredContent::Tree,
@@ -512,7 +548,7 @@ pub fn generate(
         baseline,
         desired: &desired.state,
         policy,
-        batch: batch.to_string(),
+        batch: BATCH_PLACEHOLDER.to_string(),
         quarantine: Vec::new(),
         blocking_prune: Vec::new(),
         mkdir: Vec::new(),
@@ -521,6 +557,8 @@ pub fn generate(
         restore: Vec::new(),
         meta: Vec::new(),
         prune: Vec::new(),
+        dir_meta: Vec::new(),
+        dir_meta_paths: BTreeSet::new(),
         n_blocked: 0,
         desired_content: content,
     };
@@ -545,6 +583,15 @@ pub fn generate(
         match e.bucket {
             Bucket::Unchanged => {}
             Bucket::Modified => translate_modified(&mut b, e),
+            Bucket::Moved | Bucket::MovedModified
+                if e.from == e.to
+                    && b.baseline.entries[e.from.as_ref().unwrap()].etype
+                        != b.desired.entries[e.to.as_ref().unwrap()].etype =>
+            {
+                // Same path, different entry type (e.g. file ↔ hardlink):
+                // a type change, not a relocation — resolve as a conflict.
+                translate_type_conflict(&mut b, e.from.as_ref().unwrap());
+            }
             Bucket::Moved => translate_moved(&mut b, e),
             Bucket::MovedModified => translate_moved_modified(&mut b, e),
             Bucket::Gone => translate_gone(&mut b, e, report, &mut covered),
@@ -563,41 +610,107 @@ pub fn generate(
         let (Some(f), Some(t)) = (&e.from, &e.to) else { continue };
         let (be, de) = (&baseline.entries[f], &desired.state.entries[t]);
         if Meta::of(be) != Meta::of(de) {
-            b.meta.push((
-                t.clone(),
-                vec![Op::SetMeta {
-                    path: t.clone(),
-                    before: Meta::of(be),
-                    after: Meta::of(de),
-                }],
-            ));
+            if de.etype == EntryType::Dir {
+                b.dir_meta_paths.insert(t.clone());
+            } else {
+                b.meta.push((
+                    t.clone(),
+                    vec![Op::SetMeta {
+                        path: t.clone(),
+                        before: Meta::of(be),
+                        after: Meta::of(de),
+                    }],
+                ));
+            }
         }
         // Aggregated dir members: compare each consumed pair's meta.
         if e.dir_aggregate {
             aggregate_meta(&mut b, f, t);
         }
     }
-    // MKDIR'd dirs: fresh dirs need desired meta (mtime/mode) — SET_META ops
-    // were not emitted for INTRODUCED dirs above (they have no baseline meta);
-    // emit here, reusing `desired` values as both before/after placeholder…
-    // `before` for a created dir = the fresh fs defaults are unknown at plan
-    // time; record desired values and let apply journal the true before.
+    // MKDIR'd dirs: fresh dirs need desired meta (mtime/mode) — they have no
+    // baseline entry; `before` placeholder = desired, apply journals the true
+    // before. Dir stamps go to the post-prune `dir_meta` group.
     for e in report {
         if e.bucket == Bucket::Introduced && e.etype == EntryType::Dir {
-            let p = e.path.as_ref().unwrap();
-            let de = &desired.state.entries[p];
-            b.meta.push((
-                p.clone(),
-                vec![Op::SetMeta {
-                    path: p.clone(),
-                    before: Meta::of(de),
-                    after: Meta::of(de),
-                }],
-            ));
+            b.dir_meta_paths.insert(e.path.clone().unwrap());
         }
     }
 
-    assemble(b)
+    // Parent dirs of every mutating op get their mtime bumped by the fs at
+    // exec time (child create/remove). If the parent is a desired dir it
+    // needs a final meta stamp — emitted in `dir_meta`, after prunes.
+    let mut touched = b.dir_meta_paths.clone();
+    for g in [
+        &b.quarantine,
+        &b.blocking_prune,
+        &b.mkdir,
+        &b.mov,
+        &b.copy,
+        &b.restore,
+        &b.meta,
+        &b.prune,
+    ] {
+        for (_, cluster) in g {
+            for op in cluster {
+                let mut paths = vec![op.key_path()];
+                if let Op::Move { from, .. } = op {
+                    paths.push(from); // both endpoints' parents bump
+                }
+                for p in paths {
+                    if let Some((par, _)) = p.rsplit_once('/') {
+                        touched.insert(par.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for p in touched {
+        let Some(de) = b.desired.entries.get(&p) else {
+            continue;
+        };
+        if de.etype != EntryType::Dir {
+            continue;
+        }
+        let before = b
+            .baseline
+            .entries
+            .get(&p)
+            .map(Meta::of)
+            .unwrap_or_else(|| Meta::of(de));
+        b.dir_meta.push((
+            p.clone(),
+            vec![Op::SetMeta {
+                path: p,
+                before,
+                after: Meta::of(de),
+            }],
+        ));
+    }
+
+    let mut ops = assemble(b);
+
+    // Derive the quarantine batch name from the finalized ops so identical
+    // inputs yield identical plans; then stamp it into every dest/source
+    // string that still carries the placeholder.
+    let canon = serde_json::to_string(&ops).unwrap_or_default();
+    let bh = blake3::hash(canon.as_bytes()).to_hex();
+    let batch = format!("batch-{}", &bh[..8]);
+    for op in &mut ops {
+        match op {
+            Op::Quarantine { quarantine_dest, .. } => {
+                *quarantine_dest = quarantine_dest.replacen(BATCH_PLACEHOLDER, &batch, 1);
+            }
+            Op::Copy { from, .. } | Op::Move { from, .. } => {
+                *from = from.replacen(BATCH_PLACEHOLDER, &batch, 1);
+            }
+            Op::Restore { source, .. } => {
+                *source = source.replacen(BATCH_PLACEHOLDER, &batch, 1);
+            }
+            _ => {}
+        }
+    }
+    ops
 }
 
 /// Emit SET_META for every consumed member of a `D -> E` aggregate whose
@@ -614,14 +727,18 @@ fn aggregate_meta(b: &mut Builder, d: &str, e_dir: &str) {
             continue; // straggler — handled as its own record
         };
         if be.etype == de.etype && Meta::of(be) != Meta::of(de) {
-            b.meta.push((
-                to.clone(),
-                vec![Op::SetMeta {
-                    path: to,
-                    before: Meta::of(be),
-                    after: Meta::of(de),
-                }],
-            ));
+            if de.etype == EntryType::Dir {
+                b.dir_meta_paths.insert(to);
+            } else {
+                b.meta.push((
+                    to.clone(),
+                    vec![Op::SetMeta {
+                        path: to,
+                        before: Meta::of(be),
+                        after: Meta::of(de),
+                    }],
+                ));
+            }
         }
     }
 }
@@ -631,18 +748,22 @@ fn translate_modified(b: &mut Builder, e: &CmpEntry) {
     let be = &b.baseline.entries[p];
     let de = &b.desired.entries[p];
     if e.meta_only {
-        b.meta.push((
-            p.clone(),
-            vec![Op::SetMeta {
-                path: p.clone(),
-                before: Meta::of(be),
-                after: Meta::of(de),
-            }],
-        ));
+        if be.etype == EntryType::Dir {
+            b.dir_meta_paths.insert(p.clone());
+        } else {
+            b.meta.push((
+                p.clone(),
+                vec![Op::SetMeta {
+                    path: p.clone(),
+                    before: Meta::of(be),
+                    after: Meta::of(de),
+                }],
+            ));
+        }
         return;
     }
     match be.etype {
-        EntryType::Symlink => {
+        EntryType::Symlink if de.etype == EntryType::Symlink => {
             // Link-target change = link difference → RELINK (spec 005 table).
             b.meta.push((
                 p.clone(),
@@ -655,44 +776,101 @@ fn translate_modified(b: &mut Builder, e: &CmpEntry) {
             ));
         }
         EntryType::Dir => {}
-        _ => {
-            // Content conflict at the desired path.
-            match b.policy {
-                ConflictPolicy::Ours => {
-                    b.quarantine.push((
-                        p.clone(),
-                        vec![Op::Conflict {
-                            path: p.clone(),
-                            policy: "ours".into(),
-                            note: "kept local version".into(),
-                        }],
-                    ));
-                }
-                ConflictPolicy::KeepBoth => {
-                    let dest = b.conflict_dest(p, be.hash.as_deref().unwrap_or("local"));
-                    b.mov.push((
-                        p.clone(),
-                        vec![
-                            Op::Conflict {
-                                path: p.clone(),
-                                policy: "keep-both".into(),
-                                note: format!("local kept at {dest}"),
-                            },
-                            Op::Move {
-                                from: p.clone(),
-                                to: dest,
-                                hash: be.hash.clone(),
-                            },
-                        ],
-                    ));
-                    emit_restore(b, p, de);
-                }
-                ConflictPolicy::Quarantine | ConflictPolicy::Theirs => {
-                    b.conflict_eviction(p, format!("{} wins", b.policy.as_str()));
-                    emit_restore(b, p, de);
-                }
+        _ => translate_type_conflict(b, p),
+    }
+}
+
+/// Same-path conflict (`from == to` type changes, or a MODIFIED record
+/// whose desired side isn't a baseline symlink): the path is occupied, so
+/// evict it per policy and create the desired entry — which may be any
+/// entry kind, not just content.
+fn translate_type_conflict(b: &mut Builder, p: &str) {
+    let p = p.to_string();
+    let be = &b.baseline.entries[&p];
+    let de = &b.desired.entries[&p];
+    match b.policy {
+        ConflictPolicy::Ours => {
+            b.quarantine.push((
+                p.clone(),
+                vec![Op::Conflict {
+                    path: p.clone(),
+                    policy: "ours".into(),
+                    note: "kept local version".into(),
+                }],
+            ));
+        }
+        ConflictPolicy::KeepBoth => {
+            let dest = b.conflict_dest(&p, be.hash.as_deref().unwrap_or("local"));
+            let mut cluster = vec![
+                Op::Conflict {
+                    path: p.clone(),
+                    policy: "keep-both".into(),
+                    note: format!("local kept at {dest}"),
+                },
+                Op::Move {
+                    from: p.clone(),
+                    to: dest,
+                    hash: be.hash.clone(),
+                },
+            ];
+            // A desired DIR must be created in the same cluster — the MKDIR
+            // group runs BEFORE moves, so a standalone MKDIR at an occupied
+            // path would fail its precondition.
+            if de.etype == EntryType::Dir {
+                cluster.push(Op::Mkdir {
+                    path: p.clone(),
+                    mode: de.mode,
+                });
+                b.dir_meta_paths.insert(p.clone());
+                b.mov.push((p.clone(), cluster));
+            } else {
+                b.mov.push((p.clone(), cluster));
+                emit_desired_at(b, &p, de);
             }
         }
+        ConflictPolicy::Quarantine | ConflictPolicy::Theirs => {
+            b.conflict_eviction(&p, format!("{} wins", b.policy.as_str()));
+            if de.etype == EntryType::Dir {
+                b.mkdir.push((
+                    p.clone(),
+                    vec![Op::Mkdir {
+                        path: p.clone(),
+                        mode: de.mode,
+                    }],
+                ));
+                b.dir_meta_paths.insert(p.clone());
+            } else {
+                emit_desired_at(b, &p, de);
+            }
+        }
+    }
+}
+
+/// Emit the op that creates desired entry `de` at path `to` (post-eviction).
+fn emit_desired_at(b: &mut Builder, to: &str, de: &Entry) {
+    match de.etype {
+        EntryType::Symlink => {
+            b.meta.push((
+                to.to_string(),
+                vec![Op::Relink {
+                    path: to.to_string(),
+                    before: None,
+                    after: de.link_target.clone().unwrap_or_default(),
+                    meta: Some(Meta::of(de)),
+                }],
+            ));
+        }
+        EntryType::Dir => {
+            b.mkdir.push((
+                to.to_string(),
+                vec![Op::Mkdir {
+                    path: to.to_string(),
+                    mode: de.mode,
+                }],
+            ));
+            b.dir_meta_paths.insert(to.to_string());
+        }
+        _ => emit_restore(b, to, de),
     }
 }
 
@@ -745,11 +923,11 @@ fn translate_moved_modified(b: &mut Builder, e: &CmpEntry) {
                     },
                 ],
             ));
-            emit_restore(b, &to, de);
+            emit_desired_at(b, &to, de);
         }
         ConflictPolicy::Quarantine | ConflictPolicy::Theirs => {
             b.conflict_eviction(&from, format!("{} wins", b.policy.as_str()));
-            emit_restore(b, &to, de);
+            emit_desired_at(b, &to, de);
         }
     }
 }
@@ -766,6 +944,27 @@ fn translate_gone(
     }
     let be = &b.baseline.entries[&p];
     if be.etype == EntryType::Dir {
+        // A dir with no file/symlink descendants is empty in effect — spec
+        // table: empty dirs absent from desired get PRUNE_EMPTY_DIR, not
+        // quarantine. Deepest-first ordering prunes children before parents.
+        if b
+            .baseline_descendants(&p)
+            .iter()
+            .all(|de| de.etype == EntryType::Dir)
+        {
+            let ops = vec![Op::PruneEmptyDir {
+                path: p.clone(),
+                mode: be.mode,
+            }];
+            if b.desired.entries.contains_key(&p)
+                && b.desired.entries[&p].etype != EntryType::Dir
+            {
+                b.blocking_prune.push((p.clone(), ops));
+            } else {
+                b.prune.push((p.clone(), ops));
+            }
+            return;
+        }
         // Wholesale quarantine when no descendant file is claimed by desired
         // (all gone or empty); otherwise quarantine members individually and
         // prune the husk at the end.
@@ -849,15 +1048,7 @@ fn translate_introduced(
             // Link to the bytewise-first desired File sharing the hash —
             // scan types hardlink paths after their canonical file, so that
             // file is always the canonical inode member.
-            let canon = b
-                .desired
-                .entries
-                .values()
-                .filter(|d| {
-                    d.etype == EntryType::File && d.hash == de.hash
-                })
-                .map(|d| d.path.as_str())
-                .min();
+            let canon = canonical_link(&b.desired.entries, de);
             match canon {
                 Some(c) => {
                     b.restore.push((
@@ -957,7 +1148,7 @@ fn translate_ambiguous(b: &mut Builder, e: &CmpEntry, covered: &BTreeSet<String>
                     }],
                 ));
             }
-            _ => {
+            EntryType::File => {
                 let key = group_hash(e, de);
                 b.copy.push((
                     t.clone(),
@@ -970,6 +1161,9 @@ fn translate_ambiguous(b: &mut Builder, e: &CmpEntry, covered: &BTreeSet<String>
                     }],
                 ));
             }
+            // A hardlink desire must create a link, not a plain file — the
+            // quarantined bytes are the wrong type for this path.
+            _ => emit_desired_at(b, t, de),
         }
     }
 }
@@ -988,6 +1182,7 @@ fn assemble(mut b: Builder) -> Vec<Op> {
         &mut b.restore,
         &mut b.meta,
         &mut b.prune,
+        &mut b.dir_meta,
     ] {
         g.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -1021,12 +1216,60 @@ fn assemble(mut b: Builder) -> Vec<Op> {
         b.restore,
         b.meta,
         b.prune,
+        // Dir meta stamps last: child mutations bump dir mtimes during
+        // exec, so a dir stamp earlier in the order would be undone.
+        b.dir_meta,
     ] {
         for (_, cluster) in g {
             ops.extend(cluster);
         }
     }
+    // All MOVE ops execute before any COPY, so a copy source that names a
+    // moved path must be rewritten to the move's destination (conflict
+    // name or quarantine slot) — the bytes are still there. link: restore
+    // canons are desired-side paths and are NOT rewritten: a baseline file
+    // moved aside there is exactly what makes room for the desired file
+    // the link must target.
+    let moved: BTreeMap<String, String> = ops
+        .iter()
+        .filter_map(|o| {
+            if let Op::Move { from, to, .. } = o {
+                Some((from.clone(), to.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for o in &mut ops {
+        if let Op::Copy { from, .. } = o {
+            *from = resolve_moved(&moved, from);
+        }
+    }
     ops
+}
+
+fn resolve_moved(moved: &BTreeMap<String, String>, p: &str) -> String {
+    let mut cur = p.to_string();
+    for _ in 0..64 {
+        if let Some(next) = moved.get(&cur) {
+            cur = next.clone();
+            continue;
+        }
+        // A file inside a moved dir follows the dir's move.
+        let mut best = "";
+        let mut dest = "";
+        for (f, t) in moved {
+            if cur.starts_with(&format!("{f}/")) && f.len() > best.len() {
+                best = f;
+                dest = t;
+            }
+        }
+        if best.is_empty() {
+            return cur;
+        }
+        cur = format!("{dest}/{}", &cur[best.len() + 1..]);
+    }
+    cur
 }
 
 pub fn summarize(ops: &[Op]) -> BTreeMap<String, u64> {
@@ -1130,8 +1373,7 @@ pub fn cmd_plan(
     };
     let report = crate::compare::compare(&baseline.state, &desired.state, &copts);
 
-    let batch = crate::quarantine::new_batch();
-    let ops = generate(&baseline.state, &desired, &report.entries, policy, &batch);
+    let ops = generate(&baseline.state, &desired, &report.entries, policy);
     let summary = summarize(&ops);
     let plan_ops: Vec<PlanOp> = ops
         .into_iter()

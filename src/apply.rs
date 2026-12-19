@@ -79,7 +79,7 @@ fn hash_path(p: &Path) -> Result<String> {
 }
 
 /// f64 epoch seconds → FileTime without losing the nanosecond part.
-fn f64_to_filetime(mtime: f64) -> filetime::FileTime {
+pub fn f64_to_filetime(mtime: f64) -> filetime::FileTime {
     let sec = mtime.floor() as i64;
     let nsec = ((mtime - sec as f64) * 1e9).round() as u32;
     filetime::FileTime::from_unix_time(sec, nsec)
@@ -337,13 +337,26 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
         }
         Op::PruneEmptyDir { path, mode } => {
             let p = root.join(path);
+            // Capture the dir's mtime too — rollback must recreate it
+            // bit-for-bit, and MKDIR's inverse payload carries mode alone.
+            let mtime = fs::symlink_metadata(&p).ok().map(|md| {
+                use std::os::unix::fs::MetadataExt;
+                md.mtime() as f64 + md.mtime_nsec() as f64 * 1e-9
+            });
             fs::remove_dir(&p)?;
-            Ok(json!({"inverse": {"op": "MKDIR", "path": path, "mode": mode}}))
+            Ok(json!({"inverse": {"op": "MKDIR", "path": path, "mode": mode, "mtime": mtime}}))
         }
-        Op::SetMeta { path, after, .. } => {
+        Op::SetMeta { path, before: planned_before, after, .. } => {
             let p = root.join(path);
-            let before = read_meta(&p)?;
             let md = fs::symlink_metadata(&p)?;
+            // Dirs: sibling ops bumped the live mtime already, so the live
+            // `before` is polluted — the plan's before is the true pre-apply
+            // meta. Files: live read is the truthful before (drift included).
+            let before = if md.is_dir() {
+                planned_before.clone()
+            } else {
+                read_meta(&p)?
+            };
             let is_link = md.file_type().is_symlink();
             apply_meta(&p, after, is_link)?;
             let hash_after = if md.is_file() {
@@ -360,16 +373,28 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
             let p = root.join(path);
             if before.is_some() {
                 // precondition already verified it's a symlink → safe unlink.
+                // Capture its meta first — a fresh symlink gets "now" mtime
+                // and rollback must restore the pre-apply one.
+                let old_meta = read_meta(&p)?;
                 fs::remove_file(&p)?;
+                std::os::unix::fs::symlink(after, &p)?;
+                if let Some(m) = meta {
+                    apply_meta(&p, m, true)?;
+                }
+                let inverse = json!({
+                    "op": "RELINK", "path": path,
+                    "before": after, "after": before, "meta": old_meta,
+                });
+                return Ok(json!({
+                    "link_after": after,
+                    "inverse": inverse,
+                }));
             }
             std::os::unix::fs::symlink(after, &p)?;
             if let Some(m) = meta {
                 apply_meta(&p, m, true)?;
             }
-            let inverse = match before {
-                Some(b) => json!({"op": "RELINK", "path": path, "before": after, "after": b}),
-                None => json!({"op": "REMOVE", "path": path}),
-            };
+            let inverse = json!({"op": "REMOVE", "path": path});
             Ok(json!({
                 "link_after": after,
                 "inverse": inverse,

@@ -167,6 +167,10 @@ fn exec_inverse(root: &Path, inv: &Value) -> Result<String> {
                     fs::Permissions::from_mode(mode as u32 & 0o7777),
                 );
             }
+            if let Some(mt) = inv["mtime"].as_f64() {
+                let ft = crate::apply::f64_to_filetime(mt);
+                let _ = filetime::set_file_times(&p, ft, ft);
+            }
             Ok(String::new())
         }
         "SET_META" => {
@@ -190,6 +194,11 @@ fn exec_inverse(root: &Path, inv: &Value) -> Result<String> {
                 }
             }
             std::os::unix::fs::symlink(inv["after"].as_str().unwrap_or(""), &p)?;
+            // Restore the pre-apply link meta (a fresh symlink gets "now").
+            if !inv["meta"].is_null() {
+                let meta: crate::plan::Meta = serde_json::from_value(inv["meta"].clone())?;
+                let _ = crate::apply::apply_meta(&p, &meta, true);
+            }
             Ok(String::new())
         }
         other => Ok(format!("skip unknown inverse op {other}")),
@@ -280,9 +289,52 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
     let mut quarantined: Vec<crate::quarantine::Record> = Vec::new();
     let mut failed = false;
 
-    for d in &dones {
-        let inv = &d.inverse;
-        journal.intent(d.seq, inv)?;
+    // Dir meta stamps run LAST: every other inverse (removes, moves,
+    // mkdirs, prunes) bumps parent-dir mtimes, so stamping a dir any
+    // earlier undoes it. Deferred = SET_META inverses whose path is a dir
+    // in the current (post-apply) tree.
+    let (dir_meta, rest): (Vec<&DoneOp>, Vec<&DoneOp>) =
+        dones.iter().partition(|d| {
+            d.inverse["op"] == "SET_META"
+                && fs::symlink_metadata(
+                    target_root.join(d.inverse["path"].as_str().unwrap_or("")),
+                )
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        });
+    // MOVE inverses executed in pass 1: dest-path → restored-path, so a
+    // deferred dir stamp can follow the dir to its original location.
+    let mut renames: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for (phase, d) in rest
+        .iter()
+        .map(|d| (1u8, *d))
+        .chain(dir_meta.iter().map(|d| (2u8, *d)))
+    {
+        let mut inv = d.inverse.clone();
+        if phase == 2 {
+            // Deferred dir stamp: if the dir was moved back by a pass-1
+            // inverse, follow it; if it's gone entirely (an introduced dir
+            // already rmdir'd), the stamp is moot.
+            let p = inv["path"].as_str().unwrap_or("").to_string();
+            if lstat(&target_root.join(&p)).is_none() {
+                match renames.get(&p) {
+                    Some(mapped) => inv["path"] = json!(mapped),
+                    None => {
+                        journal.outcome(
+                            d.seq,
+                            &d.op,
+                            "skipped",
+                            json!({"note": "path gone by earlier inverses"}),
+                        )?;
+                        skipped_n += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        journal.intent(d.seq, &inv)?;
         // Divergent (force mode): quarantine the file, skip the inverse —
         // its content is preserved but can't be moved back unchanged.
         let check = verify_op(&target_root, d);
@@ -323,8 +375,14 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
             skipped_n += 1;
             continue;
         }
-        match exec_inverse(&target_root, inv) {
+        match exec_inverse(&target_root, &inv) {
             Ok(note) => {
+                if inv["op"] == "MOVE" {
+                    renames.insert(
+                        inv["from"].as_str().unwrap_or("").to_string(),
+                        inv["to"].as_str().unwrap_or("").to_string(),
+                    );
+                }
                 if note.is_empty() {
                     journal.outcome(d.seq, &d.op, "done", json!({"inverse_of": d.seq}))?;
                 } else {
