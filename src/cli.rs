@@ -80,9 +80,9 @@ pub enum Commands {
     Stamp {
         /// Output bundle path (`.cairn.tar.zst`, `.zip`, or manifest file).
         output: PathBuf,
-        /// Bundle format.
-        #[arg(long, value_enum, default_value_t = StampFormat::TarZst)]
-        format: StampFormat,
+        /// Bundle format (default: inferred from output extension).
+        #[arg(long, value_enum)]
+        format: Option<StampFormat>,
         /// Include file contents (default).
         #[arg(long)]
         include_content: bool,

@@ -25,7 +25,8 @@ pub enum StampFormat {
 }
 
 pub struct StampOpts {
-    pub format: StampFormat,
+    /// Explicit format; `None` → infer from the output extension.
+    pub format: Option<StampFormat>,
     pub manifest_only: bool,
     pub no_chunks: bool,
     pub label: Option<String>,
@@ -93,11 +94,35 @@ pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> R
         return Ok(0);
     }
 
-    match opts.format {
+    let format = match opts.format {
+        Some(f) => f,
+        None => infer_format(output)?,
+    };
+    match format {
         StampFormat::TarZst => stamp_tar_zst(root, &state, &manifest_text, output, quiet)?,
         StampFormat::Zip => stamp_zip(root, &state, &manifest_text, output, quiet)?,
     }
     Ok(0)
+}
+
+/// Infer the bundle format from the output filename: `.zip` → zip;
+/// `.tar.zst` / `.tzst` → tar+zstd. Anything else needs an explicit
+/// `--format`.
+fn infer_format(output: &Path) -> Result<StampFormat> {
+    let name = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        Ok(StampFormat::Zip)
+    } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+        Ok(StampFormat::TarZst)
+    } else {
+        Err(Error::usage(format!(
+            "cannot infer bundle format from {name:?} — pass --format tar.zst|zip"
+        )))
+    }
 }
 
 /// Stale-content error: the ledger says the file has hash H but disk content

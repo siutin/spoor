@@ -271,7 +271,7 @@ impl Ledger {
         for c in &changes {
             if c.kind == ChangeKind::Move {
                 let from = c.old_path.as_ref().unwrap();
-                let tmp = format!(" cairn-move-{from}");
+                let tmp = format!("\x00cairn-move-{from}");
                 tx.execute(
                     "DELETE FROM entries WHERE path=?1 AND present=0",
                     params![&c.path],

@@ -4,7 +4,7 @@
 //! by (dev, inode) pairing and 1:1 hash pairing. Similarity / AMBIGUOUS
 //! buckets are P2 (spec 004) and deliberately absent here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -366,30 +366,45 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
     let mut moves: Vec<(usize, &Entry)> = Vec::new(); // (src idx, dst)
 
     // Source lookup by (dev, inode) — strongest pairing signal.
-    let mut by_inode: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    // Pairing must be 1:1 on BOTH sides (spec decision #2): a unique source
+    // competing for several same-inode destinations, or several sources for
+    // one destination, is ambiguous → no move; fall through to create+delete.
+    let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
     for (i, s) in sources.iter().enumerate() {
         if let (Some(dev), Some(ino)) = (s.dev, s.inode) {
-            by_inode.entry((dev, ino)).or_default().push(i);
+            src_by_inode.entry((dev, ino)).or_default().push(i);
         }
     }
+    let mut dst_by_inode: BTreeMap<(u64, u64), Vec<&String>> = BTreeMap::new();
     for na_path in &appeared {
         let na = &new.entries[*na_path];
-        let (Some(dev), Some(ino)) = (na.dev, na.inode) else { continue };
-        let Some(cands) = by_inode.get(&(dev, ino)) else { continue };
-        // Unique unused source sharing this inode. Type must be compatible:
-        // dir<->dir, symlink<->symlink, content<->content (file/hardlink
-        // subtype is position-dependent and may legitimately change).
-        let mut hits = cands.iter().copied().filter(|i| {
-            !used_src.contains(i)
-                && sources[*i].etype.carries_content() == na.etype.carries_content()
-                && (sources[*i].etype.carries_content() || sources[*i].etype == na.etype)
-        });
-        if let Some(i) = hits.next()
-            && hits.next().is_none() {
-                used_src.insert(i);
-                used_dst.insert(na.path.clone());
-                moves.push((i, na));
-            }
+        if let (Some(dev), Some(ino)) = (na.dev, na.inode) {
+            dst_by_inode.entry((dev, ino)).or_default().push(*na_path);
+        }
+    }
+    for (key, dsts) in &dst_by_inode {
+        if dsts.len() != 1 {
+            continue; // several new paths share this inode → ambiguous
+        }
+        let na = &new.entries[dsts[0].as_str()];
+        let Some(cands) = src_by_inode.get(key) else { continue };
+        // Type must be compatible: dir<->dir, symlink<->symlink,
+        // content<->content (file/hardlink subtype is position-dependent
+        // and may legitimately change).
+        let avail: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|i| {
+                !used_src.contains(i)
+                    && sources[*i].etype.carries_content() == na.etype.carries_content()
+                    && (sources[*i].etype.carries_content() || sources[*i].etype == na.etype)
+            })
+            .collect();
+        if avail.len() == 1 {
+            used_src.insert(avail[0]);
+            used_dst.insert(na.path.clone());
+            moves.push((avail[0], na));
+        }
     }
 
     // Hash pairing for remaining file/hardlink candidates: 1:1 groups only.
@@ -402,6 +417,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             src_by_hash.entry(h.as_str()).or_default().push(i);
         }
     }
+    let mut dst_by_hash: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for na_path in &appeared {
         if used_dst.contains(na_path.as_str()) {
             continue;
@@ -410,8 +426,15 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         if !na.etype.carries_content() {
             continue;
         }
-        let Some(h) = &na.hash else { continue };
-        let Some(cands) = src_by_hash.get(h.as_str()) else { continue };
+        if let Some(h) = &na.hash {
+            dst_by_hash.entry(h.as_str()).or_default().push(*na_path);
+        }
+    }
+    for (h, dsts) in &dst_by_hash {
+        if dsts.len() != 1 {
+            continue; // duplicate-content ambiguity: do not guess
+        }
+        let Some(cands) = src_by_hash.get(h) else { continue };
         let avail: Vec<usize> = cands
             .iter()
             .copied()
@@ -419,14 +442,12 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             .collect();
         if avail.len() == 1 {
             used_src.insert(avail[0]);
-            used_dst.insert(na.path.clone());
-            moves.push((avail[0], na));
+            used_dst.insert(dsts[0].clone());
+            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
         }
-        // avail.len() > 1 → duplicate-content ambiguity: do not guess
-        // (spec decision #2); the paths fall through to create/delete.
     }
 
-    // Symlink fallback: pair by unique link_target (inode pass already ran).
+    // Symlink fallback: pair by unique link_target on both sides.
     let mut src_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, s) in sources.iter().enumerate() {
         if used_src.contains(&i) {
@@ -436,6 +457,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             src_by_target.entry(t.as_str()).or_default().push(i);
         }
     }
+    let mut dst_by_target: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
     for na_path in &appeared {
         if used_dst.contains(na_path.as_str()) {
             continue;
@@ -444,8 +466,15 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         if na.etype != EntryType::Symlink {
             continue;
         }
-        let Some(t) = &na.link_target else { continue };
-        let Some(cands) = src_by_target.get(t.as_str()) else { continue };
+        if let Some(t) = &na.link_target {
+            dst_by_target.entry(t.as_str()).or_default().push(*na_path);
+        }
+    }
+    for (t, dsts) in &dst_by_target {
+        if dsts.len() != 1 {
+            continue;
+        }
+        let Some(cands) = src_by_target.get(t) else { continue };
         let avail: Vec<usize> = cands
             .iter()
             .copied()
@@ -453,8 +482,8 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             .collect();
         if avail.len() == 1 {
             used_src.insert(avail[0]);
-            used_dst.insert(na.path.clone());
-            moves.push((avail[0], na));
+            used_dst.insert(dsts[0].clone());
+            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
         }
     }
 
