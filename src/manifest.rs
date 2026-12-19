@@ -60,6 +60,10 @@ struct ManifestSer {
     hash_algo: &'static str,
     cdc: Cdc,
     root: RootMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthetic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_archive: Option<String>,
     entries: Vec<ManifestEntrySer>,
 }
 
@@ -73,6 +77,7 @@ pub fn manifest_json(
     label: &str,
     no_chunks: bool,
     created_at: chrono::DateTime<chrono::Utc>,
+    synthetic_source: Option<&str>,
 ) -> Result<String> {
     let entries = state
         .entries
@@ -110,6 +115,8 @@ pub fn manifest_json(
             label: label.to_string(),
             note: None,
         },
+        synthetic: synthetic_source.map(|_| true),
+        source_archive: synthetic_source.map(str::to_string),
         entries,
     };
     Ok(serde_json::to_string_pretty(&m)?)
@@ -132,6 +139,8 @@ pub struct ParsedManifest {
     pub root: Option<ParsedRoot>,
     #[serde(default)]
     pub synthetic: Option<bool>,
+    #[serde(default)]
+    pub source_archive: Option<String>,
     pub entries: Vec<ParsedEntry>,
 }
 
@@ -249,7 +258,7 @@ pub fn cmd_manifest(
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         })
         .unwrap_or_else(|| "root".to_string());
-    let text = manifest_json(&state, &label, no_chunks, chrono::Utc::now())?;
+    let text = manifest_json(&state, &label, no_chunks, chrono::Utc::now(), None)?;
     match output {
         Some(path) => {
             std::fs::write(path, format!("{text}\n"))?;
@@ -290,8 +299,8 @@ mod tests {
         state.entries.insert("b".into(), dir("b"));
         state.entries.insert("a".into(), dir("a"));
         let ts = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-        let j1 = manifest_json(&state, "lbl", false, ts).unwrap();
-        let j2 = manifest_json(&state, "lbl", false, ts).unwrap();
+        let j1 = manifest_json(&state, "lbl", false, ts, None).unwrap();
+        let j2 = manifest_json(&state, "lbl", false, ts, None).unwrap();
         assert_eq!(j1, j2);
         // entries sorted bytewise
         let ia = j1.find("\"a\"").unwrap();

@@ -240,9 +240,10 @@ fn meta_diff(old: &Entry, new: &Entry) -> Option<Vec<&'static str>> {
     }
 }
 
-/// Path-component edit distance used only to prefer nearer move candidates.
+/// Path-component edit distance used to prefer nearer move candidates.
 /// Counts differing components (same-directory rename = 1).
-fn path_distance(a: &str, b: &str) -> usize {
+/// Shared with the P2 compare engine's disambiguation order.
+pub(crate) fn path_distance(a: &str, b: &str) -> usize {
     let ac: Vec<&str> = a.split('/').collect();
     let bc: Vec<&str> = b.split('/').collect();
     let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();

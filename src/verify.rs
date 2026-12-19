@@ -7,13 +7,14 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
 use crate::manifest::{self, ParsedManifest};
 use crate::scan::EntryType;
+use crate::source::{ArchiveKind, SourceRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -91,70 +92,15 @@ impl VerifyReport {
 
 /// `cairn verify <source>`
 pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
-    match resolve_source(root, source)? {
-        Source::Archive(path, kind) => verify_archive(&path, kind, json, quiet),
-        Source::LiveTree(dir) => verify_live(&dir, jobs, json, quiet),
-        Source::ManifestOnly(path) => Err(Error::usage(format!(
+    match crate::source::resolve(root, source)? {
+        SourceRef::Archive(path, kind) => verify_archive(&path, kind, json, quiet),
+        SourceRef::Dir(dir) | SourceRef::Ledger(dir) => verify_live(&dir, jobs, json, quiet),
+        SourceRef::Manifest(path) => Err(Error::usage(format!(
             "{} is a manifest without content — verify needs content to check \
              (compare-only source)",
             path.display()
         ))),
     }
-}
-
-enum Source {
-    Archive(PathBuf, ArchiveKind),
-    LiveTree(PathBuf),
-    ManifestOnly(PathBuf),
-}
-
-#[derive(Clone, Copy)]
-enum ArchiveKind {
-    TarZst,
-    Tar,
-    TarGz,
-    Zip,
-}
-
-/// Source resolution per spec 001's auto-detection order.
-fn resolve_source(root: &Path, source: &str) -> Result<Source> {
-    if let Some(p) = source.strip_prefix("ledger:") {
-        return Ok(Source::LiveTree(PathBuf::from(p)));
-    }
-    let path = if Path::new(source).is_absolute() {
-        PathBuf::from(source)
-    } else {
-        root.join(source)
-    };
-    if path.is_dir() {
-        return Ok(Source::LiveTree(path));
-    }
-    if !path.exists() {
-        return Err(Error::usage(format!("source not found: {source}")));
-    }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if name.ends_with(".manifest.json") || name == "manifest.json" {
-        return Ok(Source::ManifestOnly(path));
-    }
-    if name.ends_with(".tar.zst") || name.ends_with(".tar.zstd") {
-        return Ok(Source::Archive(path, ArchiveKind::TarZst));
-    }
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        return Ok(Source::Archive(path, ArchiveKind::TarGz));
-    }
-    if name.ends_with(".tar") {
-        return Ok(Source::Archive(path, ArchiveKind::Tar));
-    }
-    if name.ends_with(".zip") {
-        return Ok(Source::Archive(path, ArchiveKind::Zip));
-    }
-    Err(Error::usage(format!(
-        "unrecognized source {source:?} (dir, .tar.zst/.tar/.tar.gz/.zip, \
-         .manifest.json, or ledger:<path>)"
-    )))
 }
 
 fn report_out(report: &VerifyReport, json: bool, quiet: bool, what: &str) -> Result<i32> {
@@ -182,6 +128,20 @@ fn report_out(report: &VerifyReport, json: bool, quiet: bool, what: &str) -> Res
 // ---------- archive verify ----------
 
 fn verify_archive(path: &Path, kind: ArchiveKind, json: bool, quiet: bool) -> Result<i32> {
+    // No embedded manifest → foreign archive. Its manifest is synthetic, and
+    // verify is meaningless for synthetic manifests (spec 003): report so.
+    if crate::ingest::embedded_manifest(path, kind)?.is_none() {
+        let msg = format!(
+            "{}: no embedded manifest — verify is meaningless for synthetic manifests",
+            path.display()
+        );
+        if json {
+            println!("{}", serde_json::to_string(&json!({"synthetic": true, "note": msg}))?);
+        } else if !quiet {
+            println!("{msg}");
+        }
+        return Ok(0);
+    }
     match kind {
         ArchiveKind::Zip => verify_zip(path, json, quiet),
         _ => verify_tar(path, kind, json, quiet),

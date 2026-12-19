@@ -2,14 +2,18 @@
 //! main.rs is clap wiring only; logic lives in the modules.
 
 mod cli;
+mod compare;
 mod config;
 mod error;
 mod hash;
 mod ignore;
+mod ingest;
 mod ledger;
 mod manifest;
 mod reconcile_scan;
+mod report;
 mod scan;
+mod source;
 mod stamp;
 mod verify;
 
@@ -104,6 +108,25 @@ fn run(cli: &cli::Cli) -> Result<i32> {
         cli::Commands::Verify { source } => {
             let root = resolve_root(cli.root.as_deref())?;
             verify::cmd_verify(&root, source, jobs, cli.json, cli.quiet)
+        }
+        cli::Commands::Compare {
+            baseline,
+            target,
+            format,
+            similarity_threshold,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            compare::cmd_compare(
+                &root,
+                baseline,
+                target,
+                &compare::CompareCmdOpts {
+                    format: *format,
+                    threshold: *similarity_threshold,
+                    jobs,
+                    json: cli.json,
+                },
+            )
         }
         cli::Commands::Completion { shell } => {
             let mut cmd = cli::Cli::command();

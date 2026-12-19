@@ -84,7 +84,7 @@ pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> R
             .unwrap_or_else(|| "root".to_string())
     });
     let manifest_text =
-        crate::manifest::manifest_json(&state, &label, opts.no_chunks, chrono::Utc::now())?;
+        crate::manifest::manifest_json(&state, &label, opts.no_chunks, chrono::Utc::now(), None)?;
 
     if opts.manifest_only {
         std::fs::write(output, format!("{manifest_text}\n"))?;
