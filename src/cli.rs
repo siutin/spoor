@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser, Subcommand};
 
+use crate::report::ReportFormat;
 use crate::stamp::StampFormat;
 
 #[derive(Parser)]
@@ -114,6 +115,20 @@ pub enum Commands {
     Verify {
         /// dir | archive file | manifest.json | ledger:<path>
         source: String,
+    },
+
+    /// Compare two tree sources; exit 0 if identical, 1 on any difference.
+    Compare {
+        /// Baseline source (dir | archive | manifest.json | ledger:<path>).
+        baseline: String,
+        /// Target source.
+        target: String,
+        /// Report format (default: table; --json selects json).
+        #[arg(long, value_enum)]
+        format: Option<ReportFormat>,
+        /// Minimum chunk-overlap score for MOVED_MODIFIED (default 0.5).
+        #[arg(long, value_name = "F")]
+        similarity_threshold: Option<f64>,
     },
 
     /// Print shell completions on stdout.
