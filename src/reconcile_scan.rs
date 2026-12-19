@@ -35,6 +35,10 @@ pub struct Change {
     /// Hash of the previous state where applicable (delete/modify/typechange).
     pub prev_hash: Option<String>,
     pub detail: Value,
+    /// Watch-event ids this change was attributed from (spec 002: watcher
+    /// attribution wins — the move's event rows already exist, so apply_scan
+    /// marks them consumed and inserts no scan-side move event).
+    pub watch_ids: Vec<i64>,
 }
 
 /// (kind, path, old_path, hash, detail) tuples as inserted into `events`.
@@ -250,9 +254,69 @@ pub(crate) fn path_distance(a: &str, b: &str) -> usize {
     (ac.len() - common) + (bc.len() - common)
 }
 
+/// A watcher-witnessed move the next scan should treat as already
+/// attributed (spec 002: watcher attribution wins). `event_ids` are the
+/// `events` rows that record the (possibly chained) move(s).
+#[derive(Debug, Clone)]
+pub struct WatchMove {
+    pub from: String,
+    pub to: String,
+    pub event_ids: Vec<i64>,
+}
+
+/// Compose unconsumed watch `move` events (`id, old_path, path`, id-ordered)
+/// into scan-time forced pairings. Chains are resolved only through
+/// intermediate paths absent from `new` — a chain endpoint that still
+/// exists in the fresh scan ends the chain there; a pair whose terminal is
+/// absent is dropped (nothing to pair it with).
+pub fn compose_watch_pairs(events: &[(i64, String, String)], new: &TreeState) -> Vec<WatchMove> {
+    // Latest move from each source path (a recreated path can legitimately
+    // appear as a `from` in two unconsumed events).
+    let mut by_from: BTreeMap<&str, (i64, &str)> = BTreeMap::new();
+    for (id, from, to) in events {
+        if by_from.get(from.as_str()).is_none_or(|(p, _)| *p < *id) {
+            by_from.insert(from.as_str(), (*id, to.as_str()));
+        }
+    }
+    // A `from` that is itself the `to` of another witnessed move is a chain
+    // intermediate — folded into the longer chain, not a separate pair —
+    // unless it still exists in the scan (surviving intermediates end their
+    // chains and are pairable in their own right).
+    let tos: HashSet<&str> = by_from.values().map(|(_, t)| *t).collect();
+    let mut out = Vec::new();
+    for from in by_from.keys() {
+        if tos.contains(from) && !new.entries.contains_key(*from) {
+            continue;
+        }
+        let mut ids = Vec::new();
+        let mut cur = *from;
+        let mut terminal = None;
+        for _ in 0..64 {
+            let Some((id, to)) = by_from.get(cur) else { break };
+            ids.push(*id);
+            if new.entries.contains_key(*to) {
+                terminal = Some(*to);
+                break;
+            }
+            cur = *to;
+        }
+        if let Some(to) = terminal {
+            out.push(WatchMove {
+                from: from.to_string(),
+                to: to.to_string(),
+                event_ids: ids,
+            });
+        }
+    }
+    out
+}
+
 /// Compute the attributed change list between previous ledger state and a
-/// fresh `TreeState`. Pure — no I/O.
-pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
+/// fresh `TreeState`, with watcher-witnessed move pairings applied first:
+/// a watch event is exact, so its (from → to) pairing is taken before any
+/// inference and its `Change` is flagged with the watch event ids.
+/// Pure — no I/O.
+pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
 
     // --- pass 1: same-path comparison ---
@@ -268,6 +332,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                         old_path: None,
                         entry: ne.clone(),
                         prev_hash: oe.hash.clone(),
+            watch_ids: Vec::new(),
                         detail: json!({
                             "type_before": oe.etype.as_str(),
                             "type_after": ne.etype.as_str(),
@@ -284,6 +349,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                                 old_path: None,
                                 entry: ne.clone(),
                                 prev_hash: oe.hash.clone(),
+            watch_ids: Vec::new(),
                                 detail: json!({
                                     "size_before": oe.size,
                                     "size_after": ne.size,
@@ -298,6 +364,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                                 old_path: None,
                                 entry: ne.clone(),
                                 prev_hash: None,
+            watch_ids: Vec::new(),
                                 detail: json!({"fields": fields}),
                             });
                         }
@@ -310,6 +377,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                                 old_path: None,
                                 entry: ne.clone(),
                                 prev_hash: None,
+            watch_ids: Vec::new(),
                                 detail: json!({
                                     "target_before": oe.link_target,
                                     "target_after": ne.link_target,
@@ -322,6 +390,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                                 old_path: None,
                                 entry: ne.clone(),
                                 prev_hash: None,
+            watch_ids: Vec::new(),
                                 detail: json!({"fields": fields}),
                             });
                         }
@@ -334,6 +403,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                                 old_path: None,
                                 entry: ne.clone(),
                                 prev_hash: None,
+            watch_ids: Vec::new(),
                                 detail: json!({"fields": fields}),
                             });
                         }
@@ -364,7 +434,24 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
 
     let mut used_src: HashSet<usize> = HashSet::new();
     let mut used_dst: HashSet<String> = HashSet::new();
-    let mut moves: Vec<(usize, &Entry)> = Vec::new(); // (src idx, dst)
+    let mut moves: Vec<(usize, &Entry, Vec<i64>)> = Vec::new(); // (src idx, dst, watch ids)
+
+    // Watcher-witnessed pairs first: exact by construction, so they take
+    // precedence over every inference below (spec 002 attribution rule).
+    for wm in forced {
+        if used_dst.contains(&wm.to) || !appeared_set.contains(wm.to.as_str()) {
+            continue;
+        }
+        let Some(si) = sources.iter().position(|s| s.path == wm.from) else {
+            continue;
+        };
+        if used_src.contains(&si) {
+            continue;
+        }
+        used_src.insert(si);
+        used_dst.insert(wm.to.clone());
+        moves.push((si, &new.entries[wm.to.as_str()], wm.event_ids.clone()));
+    }
 
     // Source lookup by (dev, inode) — strongest pairing signal.
     // Pairing must be 1:1 on BOTH sides (spec decision #2): a unique source
@@ -404,7 +491,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         if avail.len() == 1 {
             used_src.insert(avail[0]);
             used_dst.insert(na.path.clone());
-            moves.push((avail[0], na));
+            moves.push((avail[0], na, Vec::new()));
         }
     }
 
@@ -444,7 +531,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         if avail.len() == 1 {
             used_src.insert(avail[0]);
             used_dst.insert(dsts[0].clone());
-            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
+            moves.push((avail[0], &new.entries[dsts[0].as_str()], Vec::new()));
         }
     }
 
@@ -484,7 +571,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         if avail.len() == 1 {
             used_src.insert(avail[0]);
             used_dst.insert(dsts[0].clone());
-            moves.push((avail[0], &new.entries[dsts[0].as_str()]));
+            moves.push((avail[0], &new.entries[dsts[0].as_str()], Vec::new()));
         }
     }
 
@@ -493,12 +580,15 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
         (sources[a.0].path.as_str(), a.1.path.as_str())
             .cmp(&(sources[b.0].path.as_str(), b.1.path.as_str()))
     });
-    for (si, dst) in moves {
+    for (si, dst, watch_ids) in moves {
         let src = sources[si];
         let mut detail = json!({
             "inode": src.inode,
             "path_distance": path_distance(&src.path, &dst.path),
         });
+        if !watch_ids.is_empty() {
+            detail["attribution"] = json!("watch");
+        }
         if src.hash != dst.hash && src.etype.carries_content() {
             detail["hash_changed"] = json!(true);
         }
@@ -508,6 +598,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             old_path: Some(src.path.clone()),
             entry: dst.clone(),
             prev_hash: src.hash.clone(),
+            watch_ids,
             detail,
         });
         // A renamed file whose content also changed records both the move
@@ -519,6 +610,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
                 old_path: None,
                 entry: dst.clone(),
                 prev_hash: src.hash.clone(),
+            watch_ids: Vec::new(),
                 detail: json!({
                     "size_before": src.size,
                     "size_after": dst.size,
@@ -546,6 +638,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             old_path: None,
             entry: oe.clone(),
             prev_hash: oe.hash.clone(),
+            watch_ids: Vec::new(),
             detail: json!({}),
         });
     }
@@ -561,6 +654,7 @@ pub fn reconcile(prev: &PrevState, new: &TreeState) -> Vec<Change> {
             old_path: None,
             entry: new.entries[p].clone(),
             prev_hash: None,
+            watch_ids: Vec::new(),
             detail: json!({}),
         });
     }
@@ -608,7 +702,7 @@ mod tests {
     fn rename_is_move_not_create_delete() {
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
         assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
@@ -620,7 +714,7 @@ mod tests {
         // Different inode recorded (hint lost) but same content, 1:1 group.
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![file_entry("b.txt", "h1", 99)]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
     }
@@ -633,7 +727,7 @@ mod tests {
             file_entry("b.txt", "h1", 7),
             file_entry("c.txt", "h1", 8),
         ]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         let kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
         assert!(kinds.contains(&ChangeKind::Delete));
         assert_eq!(
@@ -648,7 +742,7 @@ mod tests {
         ne.size = Some(20);
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![ne]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Modify);
     }
@@ -659,7 +753,7 @@ mod tests {
         ne.mode = 0o755;
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![ne]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Meta);
     }
@@ -674,9 +768,70 @@ mod tests {
                 .collect(),
         };
         let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
-        let changes = reconcile(&p, &n);
+        let changes = reconcile_watch(&p, &n, &[]);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
         assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn forced_watch_pair_beats_inference_and_carries_ids() {
+        // Ledger has a.txt (hash h1); scan sees b.txt + c.txt both h1 —
+        // ambiguous for inference, but the watcher witnessed a->b exactly.
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![
+            file_entry("b.txt", "h1", 7),
+            file_entry("c.txt", "h1", 8),
+        ]);
+        let wm = WatchMove {
+            from: "a.txt".into(),
+            to: "b.txt".into(),
+            event_ids: vec![5],
+        };
+        let changes = reconcile_watch(&p, &n, &[wm]);
+        let mv = changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Move)
+            .expect("forced move");
+        assert_eq!(mv.path, "b.txt");
+        assert_eq!(mv.old_path.as_deref(), Some("a.txt"));
+        assert_eq!(mv.watch_ids, vec![5]);
+        // c.txt stays a plain create — the ambiguity was never guessed.
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Create && c.path == "c.txt"));
+    }
+
+    #[test]
+    fn compose_chains_through_absent_intermediates() {
+        // a->b then b->c witnessed; b is gone, c is present.
+        let n = new_state(vec![file_entry("c.txt", "h1", 9)]);
+        let events = vec![
+            (1, "a.txt".to_string(), "b.txt".to_string()),
+            (2, "b.txt".to_string(), "c.txt".to_string()),
+        ];
+        let pairs = compose_watch_pairs(&events, &n);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].from, "a.txt");
+        assert_eq!(pairs[0].to, "c.txt");
+        assert_eq!(pairs[0].event_ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn compose_stops_at_surviving_intermediate() {
+        // a->b witnessed, but b is still in the scan — no composition past it.
+        let n = new_state(vec![
+            file_entry("b.txt", "h1", 7),
+            file_entry("c.txt", "h1", 9),
+        ]);
+        let events = vec![
+            (1, "a.txt".to_string(), "b.txt".to_string()),
+            (2, "b.txt".to_string(), "c.txt".to_string()),
+        ];
+        let pairs = compose_watch_pairs(&events, &n);
+        assert_eq!(pairs.len(), 2);
+        let ab = pairs.iter().find(|p| p.from == "a.txt").unwrap();
+        assert_eq!(ab.to, "b.txt");
+        assert_eq!(ab.event_ids, vec![1]);
     }
 }

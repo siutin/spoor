@@ -97,7 +97,7 @@ pub struct EventRow {
     pub source: String,
 }
 
-fn now_f64() -> f64 {
+pub(crate) fn now_f64() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as f64 + d.subsec_nanos() as f64 * 1e-9)
@@ -251,6 +251,35 @@ impl Ledger {
         })
     }
 
+    /// Insert a watcher-witnessed move event (`scan_id` NULL — set when a
+    /// scan consumes it; `source='watch'`, spec 002).
+    pub fn insert_watch_move(
+        &self,
+        ts: f64,
+        from: &str,
+        to: &str,
+        detail: &serde_json::Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
+             VALUES (NULL,?1,'move',?2,?3,NULL,?4,'watch')",
+            params![ts, to, from, serde_json::to_string(detail)?],
+        )?;
+        Ok(())
+    }
+
+    /// Watch `move` events not yet consumed by a scan, oldest first, as
+    /// `(id, old_path, path)` triples.
+    pub fn pending_watch_moves(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, old_path, path FROM events
+             WHERE source='watch' AND kind='move' AND scan_id IS NULL
+             ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Reconcile a fresh scan against the ledger, apply all entry updates and
     /// append the attributed events — in one transaction.
     /// Returns the changes (for reporting).
@@ -261,7 +290,9 @@ impl Ledger {
         source: &str,
     ) -> Result<Vec<Change>> {
         let prev = self.load_entries()?;
-        let changes = crate::reconcile_scan::reconcile(&prev, new);
+        let watch = self.pending_watch_moves()?;
+        let forced = crate::reconcile_scan::compose_watch_pairs(&watch, new);
+        let changes = crate::reconcile_scan::reconcile_watch(&prev, new, &forced);
         let ts = now_f64();
         let tx = self.conn.unchecked_transaction()?;
 
@@ -322,6 +353,17 @@ impl Ledger {
         )?;
 
         for c in &changes {
+            if !c.watch_ids.is_empty() {
+                // Watch-attributed move: the event rows already exist.
+                // Mark them consumed by this scan; insert nothing more.
+                for id in &c.watch_ids {
+                    tx.execute(
+                        "UPDATE events SET scan_id=?1 WHERE id=?2",
+                        params![scan_id, id],
+                    )?;
+                }
+                continue;
+            }
             for ev in c.events() {
                 tx.execute(
                     "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
