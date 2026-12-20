@@ -433,6 +433,11 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
         out.state.total_bytes() as i64,
         "ok",
     )?;
+    // Checkpoint after the ledger transaction commits (spec 010); failure
+    // is a warning, never an init failure.
+    if let Err(e) = crate::checkpoint::write(&root, scan_id, "init", &out.state) {
+        eprintln!("warning: checkpoint write failed: {e}");
+    }
     let c = crate::reconcile_scan::summarize(&changes);
     println!(
         "initialized {} — {} entries recorded ({} files, {} dirs, {} bytes)",
@@ -483,6 +488,16 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
         out.state.total_bytes() as i64,
         "ok",
     )?;
+    // Checkpoint after the ledger transaction commits (spec 010); failure
+    // is a warning, never a scan failure.
+    let mut warnings = out.warnings;
+    if let Err(e) = crate::checkpoint::write(root, scan_id, "scan", &out.state) {
+        let w = format!("checkpoint write failed: {e}");
+        if !opts.quiet {
+            eprintln!("warning: {w}");
+        }
+        warnings.push(w);
+    }
     let summary = crate::reconcile_scan::summarize(&changes);
     if opts.json {
         println!(
@@ -492,7 +507,7 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
                 "files": out.state.count_files(),
                 "dirs": out.state.count_dirs(),
                 "bytes": out.state.total_bytes(),
-                "warnings": out.warnings,
+                "warnings": warnings,
                 "summary": summary.to_json(),
                 "events": changes.iter().map(|c| c.to_json(Some(scan_id))).collect::<Vec<_>>(),
             }))?

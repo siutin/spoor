@@ -77,12 +77,10 @@ fn hardlink_canonicals(state: &TreeState) -> BTreeMap<String, String> {
 pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> Result<i32> {
     let ledger = crate::ledger::Ledger::open(root)?;
     let state = ledger.load_tree()?;
-    let label = opts.label.clone().unwrap_or_else(|| {
-        root.canonicalize()
-            .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "root".to_string())
-    });
+    let label = opts
+        .label
+        .clone()
+        .unwrap_or_else(|| crate::manifest::default_label(root));
     let manifest_text =
         crate::manifest::manifest_json(&state, &label, opts.no_chunks, chrono::Utc::now(), None)?;
 
