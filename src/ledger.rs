@@ -608,24 +608,52 @@ fn parse_since(s: &str) -> Result<f64> {
     )))
 }
 
-/// `cairn gc [--tombstones-older-than <dur>]`
-pub fn cmd_gc(root: &Path, older_than: Option<&str>, json: bool) -> Result<i32> {
-    let Some(dur) = older_than else {
+/// `cairn gc [--tombstones-older-than <dur>] [--checkpoints-older-than <dur>]`
+///
+/// Each flag is an independent opt-in (spec 010); neither ⇒ nothing to do.
+pub fn cmd_gc(
+    root: &Path,
+    tombstones_older_than: Option<&str>,
+    checkpoints_older_than: Option<&str>,
+    json: bool,
+) -> Result<i32> {
+    if tombstones_older_than.is_none() && checkpoints_older_than.is_none() {
         // Retention is indefinite; gc is always opt-in.
-        println!("nothing to do (retention is indefinite; pass --tombstones-older-than <dur>)");
+        println!(
+            "nothing to do (retention is indefinite; pass --tombstones-older-than \
+             and/or --checkpoints-older-than <dur>)"
+        );
         return Ok(0);
-    };
-    let secs = parse_duration(dur)?;
-    let cutoff = now_f64() - secs;
-    let ledger = Ledger::open(root)?;
-    let removed = ledger.gc_tombstones(cutoff)?;
+    }
+    let mut tomb_removed: Option<u64> = None;
+    let mut ckpt_removed: Option<u64> = None;
+    if let Some(dur) = tombstones_older_than {
+        let cutoff = now_f64() - parse_duration(dur)?;
+        let removed = Ledger::open(root)?.gc_tombstones(cutoff)?;
+        tomb_removed = Some(removed);
+        if !json {
+            println!(
+                "removed {removed} tombstoned entr{} older than {dur}",
+                if removed == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+    if let Some(dur) = checkpoints_older_than {
+        let cutoff = now_f64() - parse_duration(dur)?;
+        let removed = crate::checkpoint::gc(root, cutoff)?;
+        ckpt_removed = Some(removed);
+        if !json {
+            println!("removed {removed} checkpoint(s) older than {dur}");
+        }
+    }
     if json {
         println!(
             "{}",
-            serde_json::to_string(&serde_json::json!({"tombstones_removed": removed}))?
+            serde_json::to_string(&serde_json::json!({
+                "tombstones_removed": tomb_removed,
+                "checkpoints_removed": ckpt_removed,
+            }))?
         );
-    } else {
-        println!("removed {removed} tombstoned entr{} older than {dur}", if removed == 1 { "y" } else { "ies" });
     }
     Ok(0)
 }

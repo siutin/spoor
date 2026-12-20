@@ -68,11 +68,17 @@ pub enum Commands {
         path: Option<String>,
     },
 
-    /// Garbage-collect tombstoned entries (always opt-in).
+    /// List scan checkpoints (scan id, timestamp, entry count, size on disk).
+    Checkpoints,
+
+    /// Garbage-collect tombstoned entries and old checkpoints (always opt-in).
     Gc {
         /// Remove tombstones older than this duration (e.g. 30d, 12h, 1d12h).
         #[arg(long, value_name = "DUR")]
         tombstones_older_than: Option<String>,
+        /// Remove checkpoints older than this duration (e.g. 30d, 12h, 1d12h).
+        #[arg(long, value_name = "DUR")]
+        checkpoints_older_than: Option<String>,
     },
 
     /// Export the current ledger state as a snapshot bundle with embedded
@@ -113,13 +119,14 @@ pub enum Commands {
     /// Rehash tree/archive contents and check against its manifest.
     /// Reports per-entry OK/HASH_MISMATCH/MISSING/EXTRA; exit 1 on failure.
     Verify {
-        /// dir | archive file | manifest.json | ledger:<path>
+        /// dir | archive file | manifest.json | ledger:<path> | checkpoint:<ref>
         source: String,
     },
 
     /// Compare two tree sources; exit 0 if identical, 1 on any difference.
     Compare {
-        /// Baseline source (dir | archive | manifest.json | ledger:<path>).
+        /// Baseline source (dir | archive | manifest.json | ledger:<path> |
+        /// checkpoint:<ref>).
         baseline: String,
         /// Target source.
         target: String,
@@ -136,7 +143,8 @@ pub enum Commands {
     Plan {
         /// Directory to converge (live tree).
         target: PathBuf,
-        /// Desired state: dir | archive | manifest.json | ledger:<path>.
+        /// Desired state: dir | archive | manifest.json | ledger:<path> |
+        /// checkpoint:<ref> (checkpoints carry no content — RESTOREs block).
         #[arg(long, value_name = "SOURCE")]
         to: String,
         /// Plan file output (default ./cairn-plan-<ts>.json).

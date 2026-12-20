@@ -95,7 +95,7 @@ pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: boo
     match crate::source::resolve(root, source)? {
         SourceRef::Archive(path, kind) => verify_archive(&path, kind, json, quiet),
         SourceRef::Dir(dir) | SourceRef::Ledger(dir) => verify_live(&dir, jobs, json, quiet),
-        SourceRef::Manifest(path) => Err(Error::usage(format!(
+        SourceRef::Manifest(path) | SourceRef::Checkpoint(path) => Err(Error::usage(format!(
             "{} is a manifest without content — verify needs content to check \
              (compare-only source)",
             path.display()

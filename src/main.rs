@@ -78,11 +78,21 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             let root = resolve_root(cli.root.as_deref())?;
             ledger::cmd_log(&root, since.as_deref(), path.as_deref(), cli.json)
         }
+        cli::Commands::Checkpoints => {
+            let root = resolve_root(cli.root.as_deref())?;
+            checkpoint::cmd_checkpoints(&root, cli.json)
+        }
         cli::Commands::Gc {
             tombstones_older_than,
+            checkpoints_older_than,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
-            ledger::cmd_gc(&root, tombstones_older_than.as_deref(), cli.json)
+            ledger::cmd_gc(
+                &root,
+                tombstones_older_than.as_deref(),
+                checkpoints_older_than.as_deref(),
+                cli.json,
+            )
         }
         cli::Commands::Stamp {
             output,
