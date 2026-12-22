@@ -84,6 +84,15 @@ pub struct PrevState {
     pub tombstones: BTreeMap<String, Entry>,
 }
 
+/// A completed row from the `scans` table — one timeline window boundary.
+pub struct ScanRow {
+    pub id: i64,
+    /// Finish time (fall back to start) as epoch seconds.
+    pub ts: f64,
+    /// files + dirs recorded by the scan.
+    pub entries: i64,
+}
+
 /// A row from the `events` table.
 pub struct EventRow {
     pub id: i64,
@@ -383,6 +392,24 @@ impl Ledger {
         }
         tx.commit()?;
         Ok(changes)
+    }
+
+    /// Completed scans, oldest first (timeline window boundaries).
+    /// Interrupted scans commit no events and carry no window.
+    pub fn query_scans(&self) -> Result<Vec<ScanRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, COALESCE(finished_at, started_at) AS ts,
+                    COALESCE(files,0)+COALESCE(dirs,0) AS n
+             FROM scans WHERE status='ok' ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(ScanRow {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                entries: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Event history, oldest first, optionally filtered.
