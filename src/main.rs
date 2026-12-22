@@ -132,6 +132,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             target,
             format,
             similarity_threshold,
+            content_only,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             compare::cmd_compare(
@@ -141,6 +142,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                 &compare::CompareCmdOpts {
                     format: *format,
                     threshold: *similarity_threshold,
+                    content_only: *content_only,
                     jobs,
                     json: cli.json,
                 },

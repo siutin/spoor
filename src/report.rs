@@ -24,6 +24,7 @@ struct JsonSummary {
     gone: usize,
     introduced: usize,
     ambiguous: usize,
+    meta_differences: usize,
 }
 
 #[derive(Serialize)]
@@ -83,6 +84,7 @@ fn summary_of(report: &CompareReport) -> JsonSummary {
         gone: report.count(Bucket::Gone),
         introduced: report.count(Bucket::Introduced),
         ambiguous: report.count(Bucket::Ambiguous),
+        meta_differences: report.meta_differences(),
     }
 }
 
@@ -182,9 +184,19 @@ fn bucket_label(b: Bucket) -> &'static str {
 
 /// Terminal table: summary counts first, then per-bucket detail.
 /// UNCHANGED detail is suppressed (usually the large majority).
-pub fn render_table(report: &CompareReport, baseline: &str, target: &str) -> String {
+/// `content_only` notes the compare mode in the header (spec 011 F3).
+pub fn render_table(
+    report: &CompareReport,
+    baseline: &str,
+    target: &str,
+    content_only: bool,
+) -> String {
     let mut s = String::new();
-    s.push_str(&format!("baseline: {baseline}\ntarget:   {target}\n\n"));
+    s.push_str(&format!("baseline: {baseline}\ntarget:   {target}\n"));
+    if content_only {
+        s.push_str("mode:     content-only\n");
+    }
+    s.push('\n');
     let sum = summary_of(report);
     let counts = [
         sum.unchanged,
@@ -217,10 +229,21 @@ pub fn render_table(report: &CompareReport, baseline: &str, target: &str) -> Str
 }
 
 /// Markdown document: same content, structured for pasting into issues.
-pub fn render_markdown(report: &CompareReport, baseline: &str, target: &str) -> String {
+pub fn render_markdown(
+    report: &CompareReport,
+    baseline: &str,
+    target: &str,
+    content_only: bool,
+) -> String {
     let mut s = String::new();
     s.push_str("# cairn compare\n\n");
-    s.push_str(&format!("- **baseline:** `{baseline}`\n- **target:** `{target}`\n\n"));
+    s.push_str(&format!(
+        "- **baseline:** `{baseline}`\n- **target:** `{target}`\n"
+    ));
+    if content_only {
+        s.push_str("- **mode:** content-only\n");
+    }
+    s.push('\n');
     s.push_str("| bucket | count |\n|---|---:|\n");
     let sum = summary_of(report);
     let counts = [

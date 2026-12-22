@@ -9,7 +9,8 @@
     "moved_modified": 1,
     "gone": 2,
     "introduced": 2,
-    "ambiguous": 1
+    "ambiguous": 1,
+    "meta_differences": 1
   },
   "entries": [
     {

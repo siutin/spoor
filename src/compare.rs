@@ -112,6 +112,24 @@ impl CompareReport {
     pub fn count(&self, b: Bucket) -> usize {
         self.entries.iter().filter(|e| e.bucket == b).count()
     }
+
+    /// Entries whose only differences are metadata (mode/uid/gid/mtime/
+    /// xattrs). Reported separately so `--content-only` can filter them
+    /// without destroying the information (spec 011 F3).
+    pub fn meta_differences(&self) -> usize {
+        self.entries.iter().filter(|e| e.meta_only).count()
+    }
+
+    /// `--content-only` (spec 011 F3): meta_only MODIFIED records reclassify
+    /// to UNCHANGED; meta_only/meta_fields stay on the record so the report
+    /// still says which metadata differed.
+    pub fn apply_content_only(&mut self) {
+        for e in &mut self.entries {
+            if e.bucket == Bucket::Modified && e.meta_only {
+                e.bucket = Bucket::Unchanged;
+            }
+        }
+    }
 }
 
 const SIZE_DELTA_SMALL: u64 = 64 * 1024;
@@ -618,6 +636,7 @@ fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
 pub struct CompareCmdOpts {
     pub format: Option<crate::report::ReportFormat>,
     pub threshold: Option<f64>,
+    pub content_only: bool,
     pub jobs: usize,
     pub json: bool,
 }
@@ -658,7 +677,10 @@ pub fn cmd_compare(
         similarity_threshold: threshold,
         allow_inode_match: baseline.live_inodes && target.live_inodes,
     };
-    let report = compare(&baseline.state, &target.state, &copts);
+    let mut report = compare(&baseline.state, &target.state, &copts);
+    if opts.content_only {
+        report.apply_content_only();
+    }
 
     let format = match opts.format {
         Some(f) => f,
@@ -674,12 +696,25 @@ pub fn cmd_compare(
             );
         }
         crate::report::ReportFormat::Table => {
-            print!("{}", crate::report::render_table(&report, baseline_src, target_src));
+            print!(
+                "{}",
+                crate::report::render_table(
+                    &report,
+                    baseline_src,
+                    target_src,
+                    opts.content_only
+                )
+            );
         }
         crate::report::ReportFormat::Markdown => {
             print!(
                 "{}",
-                crate::report::render_markdown(&report, baseline_src, target_src)
+                crate::report::render_markdown(
+                    &report,
+                    baseline_src,
+                    target_src,
+                    opts.content_only
+                )
             );
         }
     }

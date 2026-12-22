@@ -136,6 +136,11 @@ pub enum Commands {
         /// Minimum chunk-overlap score for MOVED_MODIFIED (default 0.5).
         #[arg(long, value_name = "F")]
         similarity_threshold: Option<f64>,
+        /// Content-only diff: metadata-only MODIFIED entries (mode/mtime/
+        /// uid/gid/xattrs) report as UNCHANGED, counted in the summary's
+        /// meta_differences. Hash/type/target changes still report.
+        #[arg(long)]
+        content_only: bool,
     },
 
     /// Generate a reconciliation plan converging <target-dir> toward the

@@ -440,6 +440,7 @@ fn json_schema_snapshot() {
             "ambiguous",
             "gone",
             "introduced",
+            "meta_differences",
             "modified",
             "moved",
             "moved_modified",
@@ -547,4 +548,96 @@ fn self_compare_1000_files_all_unchanged() {
     assert_eq!(s["gone"], 0);
     assert_eq!(s["introduced"], 0);
     eprintln!("1200-file self-compare took {elapsed:?}");
+}
+
+// ---------- F3: --content-only ----------
+
+/// a/b differ on: mtime only, mode only, real content. Flat layout so no
+/// dir entries add noise.
+fn build_meta_noise(root: &Path) {
+    let (a, b) = (root.join("a"), root.join("b"));
+    write(&a.join("mtime.txt"), b"same\n");
+    write(&b.join("mtime.txt"), b"same\n");
+    write(&a.join("mode.txt"), b"same\n");
+    write(&b.join("mode.txt"), b"same\n");
+    write(&a.join("content.txt"), b"old\n");
+    write(&b.join("content.txt"), b"new\n");
+    use std::os::unix::fs::PermissionsExt;
+    for d in [&a, &b] {
+        for p in walk_files(d) {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    stamp_mtimes(&a);
+    stamp_mtimes(&b);
+    std::fs::set_permissions(
+        b.join("mode.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let st = std::process::Command::new("touch")
+        .args(["-d", "@1500000000"])
+        .arg(b.join("mtime.txt"))
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+}
+
+#[test]
+fn content_only_reclassifies_meta_only_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_meta_noise(tmp.path());
+
+    // Default: mtime + mode + content all report MODIFIED.
+    let (code, r) = cmp_json(tmp.path(), "a", "b");
+    assert_eq!(code, 1, "{r}");
+    assert_eq!(r["summary"]["modified"], 3, "{r}");
+    assert_eq!(r["summary"]["meta_differences"], 2, "{r}");
+
+    // --content-only: only the content diff reports; meta diffs are
+    // UNCHANGED but counted and still carry their field detail.
+    let (code, out, err) = cmp(
+        tmp.path(),
+        "a",
+        "b",
+        &["--format", "json", "--content-only"],
+    );
+    assert_eq!(code, 1, "{err}");
+    let r: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(r["summary"]["modified"], 1, "{r}");
+    assert_eq!(r["summary"]["meta_differences"], 2, "{r}");
+    let m = entries(&r, "modified");
+    assert_eq!(m.len(), 1, "{r}");
+    assert_eq!(m[0]["path"], "content.txt", "{r}");
+    let u = entries(&r, "unchanged");
+    for (p, f) in [("mtime.txt", "mtime"), ("mode.txt", "mode")] {
+        let e = u.iter().find(|e| e["path"] == p).unwrap_or_else(|| {
+            panic!("{p} not reclassified to unchanged: {r}")
+        });
+        assert_eq!(e["meta_only"], true, "{e}");
+        assert!(
+            e["meta_fields"].as_array().unwrap().iter().any(|x| x == f),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn content_only_identical_when_only_meta_differs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    write(&a.join("f.txt"), b"same\n");
+    write(&b.join("f.txt"), b"same\n");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(a.join("f.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(b.join("f.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    stamp_mtimes(&a);
+    stamp_mtimes(&b);
+    // Meta-only diff exits 1 by default...
+    let (code, _r) = cmp_json(tmp.path(), "a", "b");
+    assert_eq!(code, 1);
+    // ...but exits 0 under --content-only, with the table noting the mode.
+    let (code, out, err) = cmp(tmp.path(), "a", "b", &["--content-only"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("content-only"), "{out}");
 }

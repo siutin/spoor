@@ -90,7 +90,8 @@ Report consumers see `MOVED dir photos/2023 → archive/2023 (47 files)` instead
   "target": "<source descriptor>",
   "generated_at": "...",
   "summary": { "unchanged": 0, "modified": 0, "moved": 0, "moved_modified": 0,
-               "gone": 0, "introduced": 0, "ambiguous": 0 },
+               "gone": 0, "introduced": 0, "ambiguous": 0,
+               "meta_differences": 0 },
   "entries": [
     { "bucket": "moved", "type": "file", "from": "a/b.txt", "to": "c/b.txt",
       "hash": "...", "dir_aggregate": false },
@@ -103,6 +104,8 @@ Report consumers see `MOVED dir photos/2023 → archive/2023 (47 files)` instead
 ```
 
 `table` format groups by bucket with counts first; `markdown` is the same content as a report document (for attaching to issues/email).
+
+`summary.meta_differences` counts entries whose only differences are metadata (`meta_only` records — mode/uid/gid/mtime/xattrs). `--content-only` reclassifies those MODIFIED records as UNCHANGED (hash, type, and symlink-target changes still report); the count survives in `meta_differences`, and the table/markdown header notes the mode.
 
 ## Performance notes
 
