@@ -15,6 +15,16 @@ pub const VERSION: u32 = 1;
 struct Tool {
     name: &'static str,
     version: &'static str,
+    /// spec 010 extension key on scan checkpoints; absent elsewhere.
+    /// Unknown-key tolerance makes this forward compatible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<ToolCheckpoint>,
+}
+
+#[derive(Serialize)]
+struct ToolCheckpoint {
+    scan_id: i64,
+    trigger: String,
 }
 
 #[derive(Serialize)]
@@ -79,6 +89,39 @@ pub fn manifest_json(
     created_at: chrono::DateTime<chrono::Utc>,
     synthetic_source: Option<&str>,
 ) -> Result<String> {
+    manifest_json_inner(state, label, no_chunks, created_at, synthetic_source, None)
+}
+
+/// Manifest for a scan checkpoint (spec 010): chunks included, plus the
+/// `tool.checkpoint` extension key recording provenance.
+pub fn checkpoint_manifest_json(
+    state: &TreeState,
+    label: &str,
+    scan_id: i64,
+    trigger: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Result<String> {
+    manifest_json_inner(
+        state,
+        label,
+        false,
+        created_at,
+        None,
+        Some(ToolCheckpoint {
+            scan_id,
+            trigger: trigger.to_string(),
+        }),
+    )
+}
+
+fn manifest_json_inner(
+    state: &TreeState,
+    label: &str,
+    no_chunks: bool,
+    created_at: chrono::DateTime<chrono::Utc>,
+    synthetic_source: Option<&str>,
+    checkpoint: Option<ToolCheckpoint>,
+) -> Result<String> {
     let entries = state
         .entries
         .values()
@@ -104,6 +147,7 @@ pub fn manifest_json(
         tool: Tool {
             name: "cairn",
             version: env!("CARGO_PKG_VERSION"),
+            checkpoint,
         },
         created_at: created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         hash_algo: "blake3",
@@ -241,6 +285,14 @@ pub fn to_tree_state(m: &ParsedManifest) -> TreeState {
     state
 }
 
+/// Default root label: the canonical directory name, or "root".
+pub fn default_label(root: &std::path::Path) -> String {
+    root.canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "root".to_string())
+}
+
 /// `cairn manifest [-o file] [--no-chunks] [--label <l>]`
 pub fn cmd_manifest(
     root: &std::path::Path,
@@ -252,12 +304,7 @@ pub fn cmd_manifest(
     let state = ledger.load_tree()?;
     let label = label
         .map(str::to_string)
-        .or_else(|| {
-            root.canonicalize()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        })
-        .unwrap_or_else(|| "root".to_string());
+        .unwrap_or_else(|| default_label(root));
     let text = manifest_json(&state, &label, no_chunks, chrono::Utc::now(), None)?;
     match output {
         Some(path) => {

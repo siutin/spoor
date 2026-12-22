@@ -50,7 +50,7 @@ impl Accessor {
             Ok(Accessor::Tree(path(&p.desired_path)?))
         } else if p.desired_kind == "ingest" {
             Ok(Accessor::Tree(path(&p.ingest_content)?))
-        } else if p.desired_kind == "manifest" {
+        } else if p.desired_kind == "manifest" || p.desired_kind == "checkpoint" {
             Ok(Accessor::Unavailable)
         } else if let Some(kind) = p.desired_kind.strip_prefix("archive:") {
             let kind = match kind {

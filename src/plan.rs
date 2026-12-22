@@ -189,7 +189,7 @@ pub struct PlanFile {
     pub target_root: String,
     pub desired_source: String,
     /// Resolved desired-source kind: "tree" | "archive:<ext>" | "manifest" |
-    /// "ingest". Apply uses it to rebuild the content accessor.
+    /// "checkpoint" | "ingest". Apply uses it to rebuild the content accessor.
     pub desired_kind: String,
     /// Absolute path of the desired source (dir or archive file).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -279,6 +279,18 @@ pub fn adapt_desired(root: &Path, source: &str, jobs: usize) -> Result<DesiredSo
             Ok(DesiredSource {
                 descriptor: source.to_string(),
                 kind: "manifest".into(),
+                path: Some(path.canonicalize()?),
+                ingest_content: None,
+                state: crate::manifest::to_tree_state(&m),
+                content: ContentSource::Unavailable,
+                synthetic: m.synthetic == Some(true),
+            })
+        }
+        crate::source::SourceRef::Checkpoint(path) => {
+            let m = crate::checkpoint::read_manifest(&path)?;
+            Ok(DesiredSource {
+                descriptor: source.to_string(),
+                kind: "checkpoint".into(),
                 path: Some(path.canonicalize()?),
                 ingest_content: None,
                 state: crate::manifest::to_tree_state(&m),

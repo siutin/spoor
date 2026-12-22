@@ -19,6 +19,9 @@ pub enum SourceRef {
     Dir(PathBuf),
     /// A bare manifest file — compare-only, no content access.
     Manifest(PathBuf),
+    /// A scan checkpoint — a zstd-compressed bare manifest under
+    /// `.cairn/checkpoints/`; compare-only like a bare manifest (spec 010).
+    Checkpoint(PathBuf),
     /// An archive file (cairn-stamped or foreign).
     Archive(PathBuf, ArchiveKind),
 }
@@ -31,11 +34,14 @@ pub enum ArchiveKind {
     Zip,
 }
 
-/// Detection order: `ledger:` prefix → existing dir → manifest file → archive
-/// extension → error. Relative paths resolve against `root`.
+/// Detection order: `ledger:`/`checkpoint:` scheme → existing dir → manifest
+/// file → archive extension → error. Relative paths resolve against `root`.
 pub fn resolve(root: &Path, source: &str) -> Result<SourceRef> {
     if let Some(p) = source.strip_prefix("ledger:") {
         return Ok(SourceRef::Ledger(root.join(p)));
+    }
+    if let Some(arg) = source.strip_prefix("checkpoint:") {
+        return Ok(SourceRef::Checkpoint(crate::checkpoint::resolve(root, arg)?));
     }
     let path = if Path::new(source).is_absolute() {
         PathBuf::from(source)
@@ -66,7 +72,7 @@ pub fn resolve(root: &Path, source: &str) -> Result<SourceRef> {
     } else {
         return Err(Error::usage(format!(
             "unrecognized source {source:?} (dir, .tar.zst/.tar/.tar.gz/.zip, \
-             .manifest.json, or ledger:<path>)"
+             .manifest.json, ledger:<path>, or checkpoint:<ref>)"
         )));
     };
     Ok(SourceRef::Archive(path, kind))
@@ -124,6 +130,12 @@ pub fn adapt(root: &Path, source: &str, jobs: usize) -> Result<AdaptedSource> {
         SourceRef::Manifest(path) => {
             let text = std::fs::read_to_string(&path)?;
             let m = crate::manifest::parse(&text)?;
+            let mut a = manifest_source(m, source);
+            a.descriptor = source.to_string();
+            Ok(a)
+        }
+        SourceRef::Checkpoint(path) => {
+            let m = crate::checkpoint::read_manifest(&path)?;
             let mut a = manifest_source(m, source);
             a.descriptor = source.to_string();
             Ok(a)
