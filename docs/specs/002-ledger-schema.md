@@ -82,6 +82,13 @@ CREATE INDEX idx_events_ts   ON events(ts);
 
 Attribution rule: `source='scan'` events are inferred by hash reconciliation (spec 004 move logic); `source='watch'` events come from paired inotify `IN_MOVED_FROM/TO` cookies and are exact. When both exist for the same paths, watcher attribution wins and scan inference is suppressed.
 
+Scan inference uses the *same* pairing implementation as compare (shared `pairing` module: content-key grouping, mutual-best disambiguation on inode-continuity then path distance, tie → no move). Two evidence asymmetries remain, both legitimate:
+
+- **(dev,inode) continuity** is scan-only: both sides of a scan reconcile are live tree states with real inodes, so a file rewritten in place or moved with a fresh copy can still be attributed where path distance would tie. Manifests/archives strip dev/inode (spec 003), so compare between archived states cannot see this evidence — a group that scan attributes as moved may report `AMBIGUOUS` in compare. This is the expected direction of disagreement.
+- **Watch attribution** is scan-only by definition.
+
+In the other direction the rules are identical: duplicate-content groups resolve to the same `MOVED`/`AMBIGUOUS` classification in both engines.
+
 ## Journal (not in SQLite)
 
 Apply/rollback history lives as append-only JSONL files in `.cairn/journal/<uuid>.jsonl` — deliberately outside SQLite so a plan can be replayed/inspected with plain text tools and copied away with the tree. Format in spec 005.

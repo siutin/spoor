@@ -13,6 +13,7 @@ mod ingest;
 mod journal;
 mod ledger;
 mod manifest;
+mod pairing;
 mod plan;
 mod quarantine;
 mod reconcile_scan;

@@ -46,6 +46,14 @@ Within one hash group, pair candidates by:
 
 If after steps 1–2 the best pairing still has multiple equally-good candidates (a genuine tie broken only by mtime/lexicographic in a group of ≥2 copies on either side), the whole group is reported as `AMBIGUOUS` instead of `MOVED` — with all candidate paths listed. Copies vs moves are indistinguishable by hash; cairn never guesses. Downstream, the reconciler treats `AMBIGUOUS` as copy-like (safe direction: duplicates rather than relocates).
 
+### Shared with scan reconcile
+
+Steps 1–2 and the tie→AMBIGUOUS rule are implemented once in the shared `pairing` module used by both compare and scan-time reconcile — grouping (file hash; `link_target` sentinel for symlinks), cost = (inode-miss, path-distance), iterative unique-mutual-minimum commits. The engines may legitimately differ only where evidence differs:
+
+- compare's step 1 requires *both* sides to carry dev+inode; archives and manifests strip them (spec 003), so a group scan could attribute by inode continuity may go `AMBIGUOUS` here
+- compare's step 4 (`MOVED_MODIFIED` via chunk similarity, below) is compare-only — scan reconcile never emits similarity moves
+- scan-only evidence flows the other way: watch-paired renames are exact attributions compare never sees (spec 002)
+
 ## Similarity scoring (step 4, locked decision #1)
 
 Both sides must have chunk maps. Chunking is **tiered FastCDC** — parameters scale with file size so small files still yield multiple chunks and remain fuzzy-matchable:
