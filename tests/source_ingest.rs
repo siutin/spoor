@@ -235,3 +235,43 @@ fn verify_on_foreign_archive_reports_synthetic() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("synthetic"), "{out}");
 }
+
+// ---------- F2: corrupt-member diagnostics ----------
+
+/// Build a zip with one Stored member, then flip a payload byte on disk —
+/// the central-directory CRC no longer matches the data.
+fn make_corrupt_zip(zpath: &std::path::Path, member: &str, payload: &[u8]) {
+    {
+        let f = std::fs::File::create(zpath).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zw.start_file(member, opts).unwrap();
+        use std::io::Write;
+        zw.write_all(payload).unwrap();
+        zw.finish().unwrap();
+    }
+    let mut bytes = std::fs::read(zpath).unwrap();
+    let pos = bytes
+        .windows(payload.len())
+        .position(|w| w == payload)
+        .expect("member payload present in archive bytes");
+    bytes[pos + 4] ^= 0xFF;
+    std::fs::write(zpath, &bytes).unwrap();
+}
+
+#[test]
+fn corrupt_zip_member_names_member_crc_and_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zpath = tmp.path().join("bad.zip");
+    let payload = b"CORRUPT-ME-0123456789abcdef-payload-f2";
+    make_corrupt_zip(&zpath, "dir/victim.txt", payload);
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (code, _o, e) = cairn(tmp.path(), &["compare", "bad.zip", "other"]);
+    assert_eq!(code, 3, "expected fail-hard I/O error: {e}");
+    assert!(e.contains("dir/victim.txt"), "member path: {e}");
+    assert!(e.contains("crc32"), "expected CRC: {e}");
+    assert!(e.contains("cloud-synced"), "hint: {e}");
+    assert!(e.contains("mid-rewrite"), "hint: {e}");
+}

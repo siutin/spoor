@@ -13,7 +13,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::{self, ParsedManifest};
 use crate::source::ArchiveKind;
 
@@ -167,6 +167,29 @@ impl std::io::Write for HashWriter<'_> {
 
 // ---------- extraction ----------
 
+/// Appended to member-level extraction failures (spec 011 F2): the common
+/// real-world cause is a cloud drive rewriting the archive mid-read.
+const SYNC_HINT: &str = "if this file is in a cloud-synced folder, \
+    it may have been read mid-rewrite — retry shortly";
+
+/// Corrupt-member error (spec 011 F2): names the member plus the expected
+/// CRC when the format records one, then the cloud-sync hint. Fail-hard is
+/// preserved — this is still `Err`, just diagnosable.
+fn corrupt_member(
+    archive: &Path,
+    member: &str,
+    crc: Option<u32>,
+    e: impl std::fmt::Display,
+) -> Error {
+    let mut m = format!("extract member {member} from {}: {e}", archive.display());
+    if let Some(c) = crc {
+        m.push_str(&format!("; expected crc32 {c:#010x}"));
+    }
+    m.push_str("; ");
+    m.push_str(SYNC_HINT);
+    Error::msg(m)
+}
+
 /// Restore a member's mode and mtime so the extracted tree scans the same
 /// metadata the archive recorded (keeps `compare` meta fields honest).
 /// Directory meta must go through this only in a post-pass — creating
@@ -196,8 +219,11 @@ fn extract_tar(path: &Path, kind: ArchiveKind, dest: &Path) -> Result<()> {
     let mut links: Vec<(String, String)> = Vec::new();
     // (mode, mtime_secs) per dir, applied once all members are extracted.
     let mut dir_meta: Vec<(PathBuf, u32, u64)> = Vec::new();
-    for entry in ar.entries()? {
-        let mut e = entry?;
+    for entry in ar
+        .entries()
+        .map_err(|e| corrupt_member(path, "<header>", None, e))?
+    {
+        let mut e = entry.map_err(|e| corrupt_member(path, "<header>", None, e))?;
         let name = member_name(&e.path_bytes());
         let Some(rel) = safe_rel(&name) else { continue };
         let out = dest.join(&rel);
@@ -215,7 +241,8 @@ fn extract_tar(path: &Path, kind: ArchiveKind, dest: &Path) -> Result<()> {
                     fs::create_dir_all(parent)?;
                 }
                 let mut w = fs::File::create(&out)?;
-                std::io::copy(&mut e, &mut w)?;
+                std::io::copy(&mut e, &mut w)
+                    .map_err(|e| corrupt_member(path, &name, None, e))?;
             }
             tar::EntryType::Symlink => {
                 if let Some(parent) = out.parent() {
@@ -289,11 +316,13 @@ fn extract_zip(path: &Path, dest: &Path) -> Result<()> {
     // Dir meta applied in a post-pass (see extract_tar).
     let mut dir_meta: Vec<(PathBuf, u32, i64)> = Vec::new();
     for i in 0..za.len() {
-        let mut f = za.by_index(i)?;
-        let name = member_name(f.name()?.as_bytes());
+        let mut f = za
+            .by_index(i)
+            .map_err(|e| corrupt_member(path, &format!("member #{i}"), None, e))?;
+        let name = member_name(f.name_raw());
         let Some(rel) = safe_rel(&name) else { continue };
         let out = dest.join(&rel);
-        let is_dir = f.is_dir() || f.name()?.ends_with('/');
+        let is_dir = f.is_dir() || f.name_raw().last() == Some(&b'/');
         if is_dir {
             fs::create_dir_all(&out)?;
             dir_meta.push((
@@ -309,12 +338,14 @@ fn extract_zip(path: &Path, dest: &Path) -> Result<()> {
         // zip unix mode S_IFLNK: member content is the verbatim target.
         if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
             let mut target = String::new();
-            f.read_to_string(&mut target)?;
+            f.read_to_string(&mut target)
+                .map_err(|e| corrupt_member(path, &name, Some(f.crc32()), e))?;
             let _ = fs::remove_file(&out);
             std::os::unix::fs::symlink(&target, &out)?;
         } else {
             let mut w = fs::File::create(&out)?;
-            std::io::copy(&mut f, &mut w)?;
+            std::io::copy(&mut f, &mut w)
+                .map_err(|e| corrupt_member(path, &name, Some(f.crc32()), e))?;
         }
         // Restore mode + mtime (zip stores 2s-granularity DOS timestamps).
         if let Some(mode) = f.unix_mode() {
