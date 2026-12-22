@@ -6,6 +6,12 @@
 //! trees only — then minimal path distance; only UNIQUE mutual-best pairs
 //! commit; a remainder that can't be paired that way is ambiguous and is
 //! never guessed (locked decision #2).
+//!
+//! Also hosts the shared dir-move aggregation (specs 004/012): compare's
+//! stage 6 and `cairn timeline` both collapse coherent file moves into
+//! directory moves through `collapse_dir_moves`.
+
+use std::collections::BTreeMap;
 
 use crate::scan::{Entry, EntryType};
 
@@ -109,4 +115,81 @@ pub fn mutual_best<'a>(
         }
     }
     committed
+}
+
+/// A collapsed directory move: the `members` of `moves` that relocated
+/// `from_dir`'s contents path-preservingly into `to_dir`.
+pub struct DirMoveGroup {
+    pub from_dir: String,
+    pub to_dir: String,
+    /// Indices into the caller's `moves` slice.
+    pub members: Vec<usize>,
+}
+
+/// Collapse coherent file moves into directory moves — the shared
+/// aggregation rule behind compare's stage 6 (spec 004) and `cairn
+/// timeline` (spec 012).
+///
+/// `dirs` are candidate source dirs, evaluated in the order given
+/// (callers pass outermost first); `desc_count(d)` is D's count of
+/// movable descendants (compare: all content-bearing baseline entries;
+/// timeline: recorded move members). For each D, still-unconsumed moves
+/// whose `from` lies under D and whose `to` preserves the D-relative tail
+/// (`to == E + "/" + rel`) tally toward target dir E; the largest E-group
+/// collapses into `D → E` when `collapse_if(coherent, desc_count(D))`
+/// holds. Collapsed members are consumed, so inner dirs evaluate only
+/// the stragglers.
+pub fn collapse_dir_moves(
+    dirs: &[String],
+    desc_count: impl Fn(&str) -> u64,
+    moves: &[(String, String)],
+    collapse_if: impl Fn(u64, u64) -> bool,
+) -> Vec<DirMoveGroup> {
+    let mut consumed = vec![false; moves.len()];
+    let mut out = Vec::new();
+    for d in dirs {
+        let n_desc = desc_count(d);
+        if n_desc == 0 {
+            continue;
+        }
+        // Root dir "" prefixes every path; others need `D/`.
+        let prefix = if d.is_empty() {
+            String::new()
+        } else {
+            format!("{d}/")
+        };
+        // Candidate target dirs E ← coherent members.
+        let mut by_e: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, (from, to)) in moves.iter().enumerate() {
+            if consumed[i] {
+                continue;
+            }
+            let Some(rel) = from.strip_prefix(&prefix) else {
+                continue;
+            };
+            // Coherent for target dir E iff `to == E + "/" + rel`.
+            if let Some(e_dir) = to.strip_suffix(&format!("/{rel}")) {
+                by_e.entry(e_dir.to_string()).or_default().push(i);
+            }
+        }
+        // Best E: max coherent count, lexicographic tiebreak.
+        let Some((e_dir, members)) = by_e
+            .into_iter()
+            .max_by(|a, b| a.1.len().cmp(&b.1.len()).then(b.0.cmp(&a.0)))
+        else {
+            continue;
+        };
+        if !collapse_if(members.len() as u64, n_desc) {
+            continue;
+        }
+        for i in &members {
+            consumed[*i] = true;
+        }
+        out.push(DirMoveGroup {
+            from_dir: d.clone(),
+            to_dir: e_dir,
+            members,
+        });
+    }
+    out
 }

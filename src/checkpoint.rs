@@ -191,10 +191,11 @@ pub fn resolve(root: &Path, arg: &str) -> Result<PathBuf> {
 /// Parse an ISO date/time prefix into an instant. Missing fields take
 /// their minimum (`2026-12-13` → `2026-12-13T00:00:00`). Pure digits are
 /// scan ids and never reach here; anything unparsable is a usage error.
-fn parse_iso_prefix(s: &str) -> Result<NaiveDateTime> {
+/// Shared with `cairn timeline --since/--until` (spec 012).
+pub(crate) fn parse_iso_prefix(s: &str) -> Result<NaiveDateTime> {
     let bad = || {
         Error::usage(format!(
-            "checkpoint:{s} — bad ISO prefix (want YYYY-MM[-DD[THH[:MM[:SS]]]])"
+            "bad ISO prefix {s:?} (want YYYY-MM[-DD[THH[:MM[:SS]]]])"
         ))
     };
     let s = s.strip_suffix('Z').unwrap_or(s);

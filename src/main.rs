@@ -22,6 +22,7 @@ mod rollback;
 mod scan;
 mod source;
 mod stamp;
+mod timeline;
 mod verify;
 mod watch;
 mod watchd;
@@ -78,6 +79,32 @@ fn run(cli: &cli::Cli) -> Result<i32> {
         cli::Commands::Log { since, path } => {
             let root = resolve_root(cli.root.as_deref())?;
             ledger::cmd_log(&root, since.as_deref(), path.as_deref(), cli.json)
+        }
+        cli::Commands::Timeline {
+            path,
+            since,
+            until,
+            net,
+            include_meta,
+            no_collapse,
+            all,
+            show_empty,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            timeline::cmd_timeline(
+                &root,
+                &timeline::TimelineOpts {
+                    path: path.clone(),
+                    since: since.clone(),
+                    until: until.clone(),
+                    net: *net,
+                    include_meta: *include_meta,
+                    no_collapse: *no_collapse,
+                    all: *all,
+                    show_empty: *show_empty,
+                    json: cli.json,
+                },
+            )
         }
         cli::Commands::Checkpoints => {
             let root = resolve_root(cli.root.as_deref())?;

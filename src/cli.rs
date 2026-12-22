@@ -68,6 +68,39 @@ pub enum Commands {
         path: Option<String>,
     },
 
+    /// Chronological windowed history: one section per scan (spec 012).
+    Timeline {
+        /// Only events whose path (or old_path, for moves) is under this
+        /// prefix; summary counts reflect the filtered set.
+        #[arg(long, value_name = "PREFIX")]
+        path: Option<String>,
+        /// First window: scan id or ISO date/datetime prefix (nearest
+        /// scan, earlier wins on ties).
+        #[arg(long, value_name = "SCAN|ISO")]
+        since: Option<String>,
+        /// Last window (same resolution as --since).
+        #[arg(long, value_name = "SCAN|ISO")]
+        until: Option<String>,
+        /// Collapse redundant per-path sequences in each window
+        /// (create+delete cancels, A→B→C shows as A→C, modify-after-create
+        /// folds). Off by default — the raw record is the truth.
+        #[arg(long)]
+        net: bool,
+        /// Include `meta` (mtime-only) events in listing and counts.
+        #[arg(long)]
+        include_meta: bool,
+        /// List every move event — don't collapse dir moves into
+        /// `(dir, N entries)` lines.
+        #[arg(long)]
+        no_collapse: bool,
+        /// Print all event lines per window (default caps at 50).
+        #[arg(long)]
+        all: bool,
+        /// Print a `no changes` line for scans with no events.
+        #[arg(long)]
+        show_empty: bool,
+    },
+
     /// List scan checkpoints (scan id, timestamp, entry count, size on disk).
     Checkpoints,
 

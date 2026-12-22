@@ -460,14 +460,16 @@ fn size_compatible(a: u64, b: u64) -> bool {
 /// For each baseline dir D (≥1 descendant file), find the target dir E
 /// capturing the most relative-path-preserving moves out of D. If coherent
 /// moves reach ≥80% of D's descendant files, they collapse into a single
-/// `MOVED D → E` dir record; stragglers stay individual.
+/// `MOVED D → E` dir record; stragglers stay individual. The grouping is
+/// the shared `crate::pairing::collapse_dir_moves` (also used by
+/// `cairn timeline`, spec 012).
 fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
     // Baseline dirs, outermost first (fewest components, then path order).
-    let mut dirs: Vec<&str> = baseline
+    let mut dirs: Vec<String> = baseline
         .entries
         .values()
         .filter(|e| e.etype == EntryType::Dir && !e.path.is_empty())
-        .map(|e| e.path.as_str())
+        .map(|e| e.path.clone())
         .collect();
     dirs.sort_by(|a, b| {
         a.matches('/').count().cmp(&b.matches('/').count()).then(a.cmp(b))
@@ -483,70 +485,57 @@ fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
             .count() as u64
     };
 
-    let is_file_move = |e: &&CmpEntry| {
+    let is_file_move = |e: &CmpEntry| {
         (e.bucket == Bucket::Moved || e.bucket == Bucket::MovedModified)
             && e.etype.carries_content()
             && !e.dir_aggregate
     };
 
-    for d in dirs {
-        let n_desc = desc_files(d);
-        if n_desc == 0 {
-            continue;
+    // Move candidates (from → to pairs; baseline paths are unique).
+    let mut moves: Vec<(String, String)> = Vec::new();
+    for e in entries.iter() {
+        if is_file_move(e)
+            && let (Some(f), Some(t)) = (&e.from, &e.to)
+        {
+            moves.push((f.clone(), t.clone()));
         }
-        let prefix = format!("{d}/");
-        // Candidate target dirs E ← coherent move count.
-        let mut by_e: BTreeMap<String, usize> = BTreeMap::new();
-        for e in entries.iter().filter(|e| is_file_move(e)) {
-            let (Some(from), Some(to)) = (&e.from, &e.to) else {
-                continue;
-            };
-            let Some(rel) = from.strip_prefix(&prefix) else {
-                continue;
-            };
-            // Coherent for target dir E iff `to == E + "/" + rel`.
-            if let Some(e_dir) = to.strip_suffix(&format!("/{rel}")) {
-                *by_e.entry(e_dir.to_string()).or_default() += 1;
-            }
+    }
+
+    // ≥ 80% coherence (integer form of coherent >= 0.8 * n_desc).
+    let groups = crate::pairing::collapse_dir_moves(&dirs, desc_files, &moves, |c, n| {
+        c * 5 >= n * 4
+    });
+
+    // Consume the coherent file records plus the now-redundant
+    // GONE(D)/INTRODUCED(E) dir records — the aggregate MOVED D→E is that
+    // dir pair's whole disposition. Stragglers stay individual.
+    let consumed_from: HashSet<&str> = groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(|i| moves[*i].0.as_str()))
+        .collect();
+    let gone_dirs: HashSet<&str> = groups.iter().map(|g| g.from_dir.as_str()).collect();
+    let new_dirs: HashSet<&str> = groups.iter().map(|g| g.to_dir.as_str()).collect();
+    entries.retain(|r| {
+        if is_file_move(r)
+            && r.from
+                .as_deref()
+                .is_some_and(|f| consumed_from.contains(f))
+        {
+            return false;
         }
-        // Best E: max coherent count, lexicographic tiebreak.
-        let Some((e_dir, coherent)) = by_e
-            .into_iter()
-            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))
-        else {
-            continue;
-        };
-        // ≥ 80% coherence (integer form of coherent >= 0.8 * n_desc).
-        if (coherent as u64) * 5 < n_desc * 4 {
-            continue;
-        }
-        // Consume the coherent file records plus the now-redundant
-        // GONE(D)/INTRODUCED(E) dir records — the aggregate MOVED D→E is
-        // that dir pair's whole disposition. Stragglers stay individual.
-        let e_prefix = format!("{e_dir}/");
-        let mut consumed = 0u64;
-        entries.retain(|r| {
-            let is_coherent = is_file_move(&r)
-                && r.from.as_deref().is_some_and(|f| {
-                    f.strip_prefix(&prefix).is_some_and(|rel| {
-                        r.to.as_deref() == Some(&format!("{e_prefix}{rel}"))
-                    })
-                });
-            if is_coherent {
-                consumed += 1;
-                return false;
-            }
-            !(r.etype == EntryType::Dir
-                && ((r.bucket == Bucket::Gone && r.path.as_deref() == Some(d))
-                    || (r.bucket == Bucket::Introduced
-                        && r.path.as_deref() == Some(e_dir.as_str()))))
-        });
+        !(r.etype == EntryType::Dir
+            && ((r.bucket == Bucket::Gone
+                && r.path.as_deref().is_some_and(|p| gone_dirs.contains(p)))
+                || (r.bucket == Bucket::Introduced
+                    && r.path.as_deref().is_some_and(|p| new_dirs.contains(p)))))
+    });
+    for g in groups {
         entries.push(CmpEntry {
             bucket: Bucket::Moved,
             etype: EntryType::Dir,
             path: None,
-            from: Some(d.to_string()),
-            to: Some(e_dir.clone()),
+            from: Some(g.from_dir.clone()),
+            to: Some(g.to_dir.clone()),
             hash: None,
             hash_from: None,
             hash_to: None,
@@ -554,7 +543,7 @@ fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
             meta_only: false,
             meta_fields: Vec::new(),
             dir_aggregate: true,
-            files: Some(consumed),
+            files: Some(g.members.len() as u64),
             candidates_from: Vec::new(),
             candidates_to: Vec::new(),
             link_target: None,
