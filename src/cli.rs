@@ -136,6 +136,15 @@ pub enum Commands {
         /// Minimum chunk-overlap score for MOVED_MODIFIED (default 0.5).
         #[arg(long, value_name = "F")]
         similarity_threshold: Option<f64>,
+        /// Content-only diff: metadata-only MODIFIED entries (mode/mtime/
+        /// uid/gid/xattrs) report as UNCHANGED, counted in the summary's
+        /// meta_differences. Hash/type/target changes still report.
+        #[arg(long)]
+        content_only: bool,
+        /// Treat name-1-001.zip literally — don't resolve Drive-style
+        /// split-export groups (stem-seq-001.zip + -002.zip …).
+        #[arg(long)]
+        no_multipart: bool,
     },
 
     /// Generate a reconciliation plan converging <target-dir> toward the
@@ -153,6 +162,10 @@ pub enum Commands {
         /// Conflict policy (default: config reconcile.conflict_policy).
         #[arg(long, value_name = "POLICY")]
         conflict_policy: Option<String>,
+        /// Treat name-1-001.zip literally — don't resolve Drive-style
+        /// split-export groups (stem-seq-001.zip + -002.zip …).
+        #[arg(long)]
+        no_multipart: bool,
     },
 
     /// Execute a plan file under the write-ahead journal.

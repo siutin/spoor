@@ -247,11 +247,8 @@ fn meta_diff(old: &Entry, new: &Entry) -> Option<Vec<&'static str>> {
 /// Path-component edit distance used to prefer nearer move candidates.
 /// Counts differing components (same-directory rename = 1).
 /// Shared with the P2 compare engine's disambiguation order.
-pub(crate) fn path_distance(a: &str, b: &str) -> usize {
-    let ac: Vec<&str> = a.split('/').collect();
-    let bc: Vec<&str> = b.split('/').collect();
-    let common = ac.iter().zip(bc.iter()).take_while(|(x, y)| x == y).count();
-    (ac.len() - common) + (bc.len() - common)
+fn path_distance(a: &str, b: &str) -> usize {
+    crate::pairing::path_distance(a, b)
 }
 
 /// A watcher-witnessed move the next scan should treat as already
@@ -453,125 +450,115 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
         moves.push((si, &new.entries[wm.to.as_str()], wm.event_ids.clone()));
     }
 
-    // Source lookup by (dev, inode) — strongest pairing signal.
-    // Pairing must be 1:1 on BOTH sides (spec decision #2): a unique source
-    // competing for several same-inode destinations, or several sources for
-    // one destination, is ambiguous → no move; fall through to create+delete.
-    let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
-    for (i, s) in sources.iter().enumerate() {
-        if let (Some(dev), Some(ino)) = (s.dev, s.inode) {
-            src_by_inode.entry((dev, ino)).or_default().push(i);
+    // Inode-continuity pass — the strongest pairing signal, and scan-only
+    // evidence: (dev,inode) survives in the ledger but not in manifests or
+    // archives, so compare can never see it (specs 002/004 document when
+    // outputs may legitimately differ). Groups share the same mutual-best
+    // disambiguation as compare (crate::pairing).
+    {
+        let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
+        for (i, s) in sources.iter().enumerate() {
+            if used_src.contains(&i) {
+                continue;
+            }
+            if let (Some(dev), Some(ino)) = (s.dev, s.inode) {
+                src_by_inode.entry((dev, ino)).or_default().push(i);
+            }
         }
-    }
-    let mut dst_by_inode: BTreeMap<(u64, u64), Vec<&String>> = BTreeMap::new();
-    for na_path in &appeared {
-        let na = &new.entries[*na_path];
-        if let (Some(dev), Some(ino)) = (na.dev, na.inode) {
-            dst_by_inode.entry((dev, ino)).or_default().push(*na_path);
+        let mut dst_by_inode: BTreeMap<(u64, u64), Vec<&String>> = BTreeMap::new();
+        for na_path in &appeared {
+            if used_dst.contains(na_path.as_str()) {
+                continue;
+            }
+            let na = &new.entries[*na_path];
+            if let (Some(dev), Some(ino)) = (na.dev, na.inode) {
+                dst_by_inode.entry((dev, ino)).or_default().push(*na_path);
+            }
         }
-    }
-    for (key, dsts) in &dst_by_inode {
-        if dsts.len() != 1 {
-            continue; // several new paths share this inode → ambiguous
-        }
-        let na = &new.entries[dsts[0].as_str()];
-        let Some(cands) = src_by_inode.get(key) else { continue };
-        // Type must be compatible: dir<->dir, symlink<->symlink,
-        // content<->content (file/hardlink subtype is position-dependent
-        // and may legitimately change).
-        let avail: Vec<usize> = cands
-            .iter()
-            .copied()
-            .filter(|i| {
-                !used_src.contains(i)
-                    && sources[*i].etype.carries_content() == na.etype.carries_content()
-                    && (sources[*i].etype.carries_content() || sources[*i].etype == na.etype)
-            })
-            .collect();
-        if avail.len() == 1 {
-            used_src.insert(avail[0]);
-            used_dst.insert(na.path.clone());
-            moves.push((avail[0], na, Vec::new()));
-        }
-    }
-
-    // Hash pairing for remaining file/hardlink candidates: 1:1 groups only.
-    let mut src_by_hash: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, s) in sources.iter().enumerate() {
-        if used_src.contains(&i) {
-            continue;
-        }
-        if let Some(h) = &s.hash {
-            src_by_hash.entry(h.as_str()).or_default().push(i);
-        }
-    }
-    let mut dst_by_hash: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for na_path in &appeared {
-        if used_dst.contains(na_path.as_str()) {
-            continue;
-        }
-        let na = &new.entries[*na_path];
-        if !na.etype.carries_content() {
-            continue;
-        }
-        if let Some(h) = &na.hash {
-            dst_by_hash.entry(h.as_str()).or_default().push(*na_path);
-        }
-    }
-    for (h, dsts) in &dst_by_hash {
-        if dsts.len() != 1 {
-            continue; // duplicate-content ambiguity: do not guess
-        }
-        let Some(cands) = src_by_hash.get(h) else { continue };
-        let avail: Vec<usize> = cands
-            .iter()
-            .copied()
-            .filter(|i| !used_src.contains(i))
-            .collect();
-        if avail.len() == 1 {
-            used_src.insert(avail[0]);
-            used_dst.insert(dsts[0].clone());
-            moves.push((avail[0], &new.entries[dsts[0].as_str()], Vec::new()));
+        for (key, dsts) in &dst_by_inode {
+            let Some(cands) = src_by_inode.get(key) else { continue };
+            // Type must be compatible: dir<->dir, symlink<->symlink,
+            // content<->content (file/hardlink subtype is position-dependent
+            // and may legitimately change).
+            let compat = |s: &Entry| {
+                let d = &new.entries[dsts[0].as_str()];
+                s.etype.carries_content() == d.etype.carries_content()
+                    && (s.etype.carries_content() || s.etype == d.etype)
+            };
+            let mut bs: Vec<&Entry> = cands
+                .iter()
+                .copied()
+                .filter(|i| !used_src.contains(i) && compat(sources[*i]))
+                .map(|i| sources[i])
+                .collect();
+            let mut ts: Vec<&Entry> = dsts
+                .iter()
+                .filter(|p| !used_dst.contains(p.as_str()))
+                .map(|p| &new.entries[p.as_str()])
+                .collect();
+            bs.sort_by(|a, b| a.path.cmp(&b.path));
+            ts.sort_by(|a, b| a.path.cmp(&b.path));
+            for (be, te) in crate::pairing::mutual_best(&mut bs, &mut ts, |b, t| {
+                crate::pairing::pair_cost(b, t, true)
+            }) {
+                let Some(si) = sources.iter().position(|s| std::ptr::eq(*s, be)) else {
+                    continue;
+                };
+                used_src.insert(si);
+                used_dst.insert(te.path.clone());
+                moves.push((si, te, Vec::new()));
+            }
         }
     }
 
-    // Symlink fallback: pair by unique link_target on both sides.
-    let mut src_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, s) in sources.iter().enumerate() {
-        if used_src.contains(&i) {
-            continue;
+    // Content-key pass — identical to the compare engine's stage 3
+    // (crate::pairing): files/hardlinks group by content hash, symlinks by
+    // link target; unique mutual-best pairs commit; remainders are
+    // ambiguous and fall through to create+delete, never guessed.
+    {
+        let mut src_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, s) in sources.iter().enumerate() {
+            if used_src.contains(&i) {
+                continue;
+            }
+            if let Some(k) = crate::pairing::group_key(s) {
+                src_groups.entry(k).or_default().push(i);
+            }
         }
-        if let Some(t) = &s.link_target {
-            src_by_target.entry(t.as_str()).or_default().push(i);
+        let mut dst_groups: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for na_path in &appeared {
+            if used_dst.contains(na_path.as_str()) {
+                continue;
+            }
+            if let Some(k) = crate::pairing::group_key(&new.entries[*na_path]) {
+                dst_groups.entry(k).or_default().push(*na_path);
+            }
         }
-    }
-    let mut dst_by_target: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
-    for na_path in &appeared {
-        if used_dst.contains(na_path.as_str()) {
-            continue;
-        }
-        let na = &new.entries[*na_path];
-        if na.etype != EntryType::Symlink {
-            continue;
-        }
-        if let Some(t) = &na.link_target {
-            dst_by_target.entry(t.as_str()).or_default().push(*na_path);
-        }
-    }
-    for (t, dsts) in &dst_by_target {
-        if dsts.len() != 1 {
-            continue;
-        }
-        let Some(cands) = src_by_target.get(t) else { continue };
-        let avail: Vec<usize> = cands
-            .iter()
-            .copied()
-            .filter(|i| !used_src.contains(i))
-            .collect();
-        if avail.len() == 1 {
-            used_src.insert(avail[0]);
-            used_dst.insert(dsts[0].clone());
-            moves.push((avail[0], &new.entries[dsts[0].as_str()], Vec::new()));
+        for (key, dsts) in &dst_groups {
+            let Some(cands) = src_groups.get(key) else { continue };
+            let mut bs: Vec<&Entry> = cands
+                .iter()
+                .copied()
+                .filter(|i| !used_src.contains(i))
+                .map(|i| sources[i])
+                .collect();
+            let mut ts: Vec<&Entry> = dsts
+                .iter()
+                .filter(|p| !used_dst.contains(p.as_str()))
+                .map(|p| &new.entries[p.as_str()])
+                .collect();
+            bs.sort_by(|a, b| a.path.cmp(&b.path));
+            ts.sort_by(|a, b| a.path.cmp(&b.path));
+            for (be, te) in crate::pairing::mutual_best(&mut bs, &mut ts, |b, t| {
+                crate::pairing::pair_cost(b, t, true)
+            }) {
+                let Some(si) = sources.iter().position(|s| std::ptr::eq(*s, be)) else {
+                    continue;
+                };
+                used_src.insert(si);
+                used_dst.insert(te.path.clone());
+                moves.push((si, te, Vec::new()));
+            }
         }
     }
 

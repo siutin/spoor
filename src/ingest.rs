@@ -9,11 +9,12 @@
 //!
 //! This is the only place `compare` may write to disk.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::{self, ParsedManifest};
 use crate::source::ArchiveKind;
 
@@ -108,7 +109,7 @@ pub fn ingest(path: &Path, kind: ArchiveKind) -> Result<ParsedManifest> {
     let content = cache.join("content");
     fs::create_dir_all(&content)?;
     match kind {
-        ArchiveKind::Zip => extract_zip(path, &content)?,
+        ArchiveKind::Zip => extract_zip(path, &content, None)?,
         _ => extract_tar(path, kind, &content)?,
     }
     let cfg = crate::config::Config::default();
@@ -136,6 +137,66 @@ pub fn ingest(path: &Path, kind: ArchiveKind) -> Result<ParsedManifest> {
 /// Used by the reconciler to read desired files directly.
 pub fn content_dir(path: &Path) -> Result<PathBuf> {
     Ok(ingest_cache_dir().join(archive_key(path)?).join("content"))
+}
+
+/// Ingest a multi-part group (spec 011 F4): parts extract into one content
+/// dir and are scanned as a single logical archive. Member paths must be
+/// disjoint across parts — an overlap means the user mixed files from
+/// different exports, and that's a hard error naming the member.
+pub fn ingest_group(paths: &[PathBuf]) -> Result<ParsedManifest> {
+    let key = group_key(paths)?;
+    let cache = ingest_cache_dir().join(&key);
+    let cached = cache.join("manifest.json");
+    let complete = cache.join("complete");
+    if complete.exists() && cached.exists() {
+        let text = fs::read_to_string(&cached)?;
+        return manifest::parse(&text);
+    }
+    if cache.exists() {
+        fs::remove_dir_all(&cache)?;
+    }
+    let content = cache.join("content");
+    fs::create_dir_all(&content)?;
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    for part in paths {
+        extract_zip(part, &content, Some(&mut seen))?;
+    }
+    let cfg = crate::config::Config::default();
+    let out = crate::scan::scan_tree(&content, &cfg, 0)?;
+    for w in &out.warnings {
+        eprintln!("warning: ingest: {w}");
+    }
+    let source_name = match paths.first().and_then(|p| p.file_name()) {
+        Some(n) => format!("{} (+{} parts)", n.to_string_lossy(), paths.len() - 1),
+        None => String::new(),
+    };
+    let text = manifest::manifest_json(
+        &out.state,
+        &source_name,
+        false,
+        chrono::Utc::now(),
+        Some(&source_name),
+    )?;
+    fs::write(&cached, format!("{text}\n"))?;
+    fs::write(&complete, b"")?;
+    manifest::parse(&text)
+}
+
+/// The extracted-content dir of an ingested group (after `ingest_group`
+/// ran). Used by the reconciler to read desired files directly.
+pub fn group_content_dir(paths: &[PathBuf]) -> Result<PathBuf> {
+    Ok(ingest_cache_dir().join(group_key(paths)?).join("content"))
+}
+
+/// Group cache key: BLAKE3 over the part files' bytes in part order —
+/// any reorder, missing, or altered part changes the key.
+fn group_key(paths: &[PathBuf]) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for p in paths {
+        let mut f = fs::File::open(p)?;
+        std::io::copy(&mut f, &mut HashWriter(&mut h))?;
+    }
+    Ok(h.finalize().to_hex().to_string())
 }
 
 /// BLAKE3 hex of the archive file itself — the cache key.
@@ -167,6 +228,29 @@ impl std::io::Write for HashWriter<'_> {
 
 // ---------- extraction ----------
 
+/// Appended to member-level extraction failures (spec 011 F2): the common
+/// real-world cause is a cloud drive rewriting the archive mid-read.
+const SYNC_HINT: &str = "if this file is in a cloud-synced folder, \
+    it may have been read mid-rewrite — retry shortly";
+
+/// Corrupt-member error (spec 011 F2): names the member plus the expected
+/// CRC when the format records one, then the cloud-sync hint. Fail-hard is
+/// preserved — this is still `Err`, just diagnosable.
+fn corrupt_member(
+    archive: &Path,
+    member: &str,
+    crc: Option<u32>,
+    e: impl std::fmt::Display,
+) -> Error {
+    let mut m = format!("extract member {member} from {}: {e}", archive.display());
+    if let Some(c) = crc {
+        m.push_str(&format!("; expected crc32 {c:#010x}"));
+    }
+    m.push_str("; ");
+    m.push_str(SYNC_HINT);
+    Error::msg(m)
+}
+
 /// Restore a member's mode and mtime so the extracted tree scans the same
 /// metadata the archive recorded (keeps `compare` meta fields honest).
 /// Directory meta must go through this only in a post-pass — creating
@@ -196,8 +280,11 @@ fn extract_tar(path: &Path, kind: ArchiveKind, dest: &Path) -> Result<()> {
     let mut links: Vec<(String, String)> = Vec::new();
     // (mode, mtime_secs) per dir, applied once all members are extracted.
     let mut dir_meta: Vec<(PathBuf, u32, u64)> = Vec::new();
-    for entry in ar.entries()? {
-        let mut e = entry?;
+    for entry in ar
+        .entries()
+        .map_err(|e| corrupt_member(path, "<header>", None, e))?
+    {
+        let mut e = entry.map_err(|e| corrupt_member(path, "<header>", None, e))?;
         let name = member_name(&e.path_bytes());
         let Some(rel) = safe_rel(&name) else { continue };
         let out = dest.join(&rel);
@@ -215,7 +302,8 @@ fn extract_tar(path: &Path, kind: ArchiveKind, dest: &Path) -> Result<()> {
                     fs::create_dir_all(parent)?;
                 }
                 let mut w = fs::File::create(&out)?;
-                std::io::copy(&mut e, &mut w)?;
+                std::io::copy(&mut e, &mut w)
+                    .map_err(|e| corrupt_member(path, &name, None, e))?;
             }
             tar::EntryType::Symlink => {
                 if let Some(parent) = out.parent() {
@@ -283,17 +371,37 @@ fn zip_unix_time(dt: zip::DateTime) -> Option<i64> {
     }
 }
 
-fn extract_zip(path: &Path, dest: &Path) -> Result<()> {
+fn extract_zip(
+    path: &Path,
+    dest: &Path,
+    dup: Option<&mut HashMap<String, PathBuf>>,
+) -> Result<()> {
     let file = fs::File::open(path)?;
     let mut za = zip::ZipArchive::new(file)?;
     // Dir meta applied in a post-pass (see extract_tar).
     let mut dir_meta: Vec<(PathBuf, u32, i64)> = Vec::new();
+    let mut dup = dup;
     for i in 0..za.len() {
-        let mut f = za.by_index(i)?;
-        let name = member_name(f.name()?.as_bytes());
+        let mut f = za
+            .by_index(i)
+            .map_err(|e| corrupt_member(path, &format!("member #{i}"), None, e))?;
+        let name = member_name(f.name_raw());
         let Some(rel) = safe_rel(&name) else { continue };
+        // Multi-part groups must have disjoint member paths (spec 011 F4):
+        // a repeated member means the user grabbed files from different
+        // exports — hard error naming the duplicated member.
+        if let Some(dup) = dup.as_deref_mut() {
+            if let Some(first) = dup.get(&name) {
+                return Err(Error::msg(format!(
+                    "multi-part archive group: member {name} appears in both {} and {}",
+                    first.display(),
+                    path.display()
+                )));
+            }
+            dup.insert(name.clone(), path.to_path_buf());
+        }
         let out = dest.join(&rel);
-        let is_dir = f.is_dir() || f.name()?.ends_with('/');
+        let is_dir = f.is_dir() || f.name_raw().last() == Some(&b'/');
         if is_dir {
             fs::create_dir_all(&out)?;
             dir_meta.push((
@@ -309,12 +417,14 @@ fn extract_zip(path: &Path, dest: &Path) -> Result<()> {
         // zip unix mode S_IFLNK: member content is the verbatim target.
         if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
             let mut target = String::new();
-            f.read_to_string(&mut target)?;
+            f.read_to_string(&mut target)
+                .map_err(|e| corrupt_member(path, &name, Some(f.crc32()), e))?;
             let _ = fs::remove_file(&out);
             std::os::unix::fs::symlink(&target, &out)?;
         } else {
             let mut w = fs::File::create(&out)?;
-            std::io::copy(&mut f, &mut w)?;
+            std::io::copy(&mut f, &mut w)
+                .map_err(|e| corrupt_member(path, &name, Some(f.crc32()), e))?;
         }
         // Restore mode + mtime (zip stores 2s-granularity DOS timestamps).
         if let Some(mode) = f.unix_mode() {

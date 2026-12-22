@@ -46,6 +46,21 @@ pub fn cairn_stdin(dir: &Path, args: &[&str], input: &str) -> (i32, String, Stri
     )
 }
 
+/// Run cairn with extra environment variables on the child (e.g. HOME).
+pub fn cairn_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    cmd.args(args).current_dir(dir);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("spawn cairn");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 /// Run cairn with --root pointing elsewhere (cwd-independent).
 pub fn cairn_at(root: &Path, args: &[&str]) -> (i32, String, String) {
     let mut full = vec!["--root"];

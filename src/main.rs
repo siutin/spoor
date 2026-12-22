@@ -13,6 +13,7 @@ mod ingest;
 mod journal;
 mod ledger;
 mod manifest;
+mod pairing;
 mod plan;
 mod quarantine;
 mod reconcile_scan;
@@ -132,6 +133,8 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             target,
             format,
             similarity_threshold,
+            content_only,
+            no_multipart,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             compare::cmd_compare(
@@ -141,6 +144,8 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                 &compare::CompareCmdOpts {
                     format: *format,
                     threshold: *similarity_threshold,
+                    content_only: *content_only,
+                    no_multipart: *no_multipart,
                     jobs,
                     json: cli.json,
                 },
@@ -151,6 +156,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             to,
             output,
             conflict_policy,
+            no_multipart,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             plan::cmd_plan(
@@ -160,6 +166,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                 output.as_deref(),
                 &plan::PlanCmdOpts {
                     conflict_policy: conflict_policy.clone(),
+                    no_multipart: *no_multipart,
                     jobs,
                     json: cli.json,
                 },

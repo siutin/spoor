@@ -12,7 +12,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::hash::Chunk;
-use crate::reconcile_scan::path_distance;
 use crate::scan::{Entry, EntryType, TreeState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -111,6 +110,24 @@ impl CompareReport {
 
     pub fn count(&self, b: Bucket) -> usize {
         self.entries.iter().filter(|e| e.bucket == b).count()
+    }
+
+    /// Entries whose only differences are metadata (mode/uid/gid/mtime/
+    /// xattrs). Reported separately so `--content-only` can filter them
+    /// without destroying the information (spec 011 F3).
+    pub fn meta_differences(&self) -> usize {
+        self.entries.iter().filter(|e| e.meta_only).count()
+    }
+
+    /// `--content-only` (spec 011 F3): meta_only MODIFIED records reclassify
+    /// to UNCHANGED; meta_only/meta_fields stay on the record so the report
+    /// still says which metadata differed.
+    pub fn apply_content_only(&mut self) {
+        for e in &mut self.entries {
+            if e.bucket == Bucket::Modified && e.meta_only {
+                e.bucket = Bucket::Unchanged;
+            }
+        }
     }
 }
 
@@ -250,17 +267,6 @@ fn meta_fields(a: &Entry, b: &Entry) -> Vec<&'static str> {
     f
 }
 
-/// Content-group key for stage 3: files/hardlinks by content hash, symlinks
-/// by link target (a moved link is the same "definition" elsewhere).
-/// Dirs return None — they only match by path (and stage-6 aggregation).
-fn group_key(e: &Entry) -> Option<String> {
-    match e.etype {
-        EntryType::File | EntryType::Hardlink => e.hash.clone(),
-        EntryType::Symlink => e.link_target.as_ref().map(|t| format!("\0{t}")),
-        EntryType::Dir => None,
-    }
-}
-
 /// Stage 3: pair remaining same-key entries by the locked disambiguation
 /// order (inode+dev → path distance → mtime → lexicographic). Any pairing
 /// that could only be resolved by the mtime/lexicographic tiebreaks is a
@@ -277,12 +283,12 @@ fn pair_exact(
     let mut b_groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut t_groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for p in free_b.iter() {
-        if let Some(k) = group_key(b_map[p]) {
+        if let Some(k) = crate::pairing::group_key(b_map[p]) {
             b_groups.entry(k).or_default().push(p);
         }
     }
     for p in free_t.iter() {
-        if let Some(k) = group_key(t_map[p]) {
+        if let Some(k) = crate::pairing::group_key(t_map[p]) {
             t_groups.entry(k).or_default().push(p);
         }
     }
@@ -301,43 +307,20 @@ fn pair_exact(
         b_rem.sort_by(|a, b| a.path.cmp(&b.path));
         t_rem.sort_by(|a, b| a.path.cmp(&b.path));
 
-        // Iteratively commit unique mutual-best pairs: (b,t) commits when
-        // b's unique lowest-cost target is t AND t's unique lowest-cost
-        // baseline is b. Cost = (inode-mismatch, path distance).
-        loop {
-            let mut b_best: Vec<Vec<usize>> = Vec::with_capacity(b_rem.len());
-            for b in &b_rem {
-                b_best.push(argmins(t_rem.iter().map(|t| cost(b, t, opts))));
-            }
-            let mut t_best: Vec<Vec<usize>> = Vec::with_capacity(t_rem.len());
-            for t in &t_rem {
-                t_best.push(argmins(b_rem.iter().map(|b| cost(b, t, opts))));
-            }
-            let mut pairs: Vec<(usize, usize)> = Vec::new();
-            for (bi, bests) in b_best.iter().enumerate() {
-                if bests.len() == 1 {
-                    let ti = bests[0];
-                    if t_best[ti].len() == 1 && t_best[ti][0] == bi {
-                        pairs.push((bi, ti));
-                    }
-                }
-            }
-            if pairs.is_empty() {
-                break;
-            }
-            pairs.sort_unstable();
-            for (bi, ti) in pairs.iter().rev() {
-                let be = b_rem.remove(*bi);
-                let te = t_rem.remove(*ti);
-                free_b.remove(be.path.as_str());
-                free_t.remove(te.path.as_str());
-                let mut r = CmpEntry::one(Bucket::Moved, be);
-                r.path = None;
-                r.from = Some(be.path.clone());
-                r.to = Some(te.path.clone());
-                r.etype = be.etype;
-                out.push(r);
-            }
+        // Unique mutual-best pairs commit; anything unpairable is
+        // AMBIGUOUS, never guessed (shared with scan reconcile via
+        // crate::pairing — spec 011 F5).
+        for (be, te) in crate::pairing::mutual_best(&mut b_rem, &mut t_rem, |b, t| {
+            crate::pairing::pair_cost(b, t, opts.allow_inode_match)
+        }) {
+            free_b.remove(be.path.as_str());
+            free_t.remove(te.path.as_str());
+            let mut r = CmpEntry::one(Bucket::Moved, be);
+            r.path = None;
+            r.from = Some(be.path.clone());
+            r.to = Some(te.path.clone());
+            r.etype = be.etype;
+            out.push(r);
         }
 
         // Unpairable remainder with candidates on both sides → AMBIGUOUS.
@@ -370,39 +353,6 @@ fn pair_exact(
         }
         // One-sided remainders stay free → stage 5 GONE/INTRODUCED.
     }
-}
-
-/// Pair cost for stage 3: prefer inode+dev equality (live trees only), then
-/// minimal path-component distance. `(false < true)` puts inode matches first.
-fn cost(b: &Entry, t: &Entry, opts: &CompareOpts) -> (bool, usize) {
-    let inode_miss = !(opts.allow_inode_match
-        && b.dev.is_some()
-        && b.dev == t.dev
-        && b.inode.is_some()
-        && b.inode == t.inode);
-    (inode_miss, path_distance(&b.path, &t.path))
-}
-
-/// Indices of all minimal elements (sorted); len>1 = tie.
-fn argmins<I: Iterator<Item = (bool, usize)>>(costs: I) -> Vec<usize> {
-    let mut best: Option<(bool, usize)> = None;
-    let mut idx = Vec::new();
-    for (i, c) in costs.enumerate() {
-        match best {
-            None => {
-                best = Some(c);
-                idx.push(i);
-            }
-            Some(b) if c < b => {
-                best = Some(c);
-                idx.clear();
-                idx.push(i);
-            }
-            Some(b) if c == b => idx.push(i),
-            _ => {}
-        }
-    }
-    idx
 }
 
 /// Stage 4: chunk-multiset overlap (weighted Jaccard) between remaining
@@ -618,6 +568,8 @@ fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
 pub struct CompareCmdOpts {
     pub format: Option<crate::report::ReportFormat>,
     pub threshold: Option<f64>,
+    pub content_only: bool,
+    pub no_multipart: bool,
     pub jobs: usize,
     pub json: bool,
 }
@@ -632,8 +584,8 @@ pub fn cmd_compare(
     target_src: &str,
     opts: &CompareCmdOpts,
 ) -> crate::error::Result<i32> {
-    let baseline = crate::source::adapt(root, baseline_src, opts.jobs)?;
-    let target = crate::source::adapt(root, target_src, opts.jobs)?;
+    let baseline = crate::source::adapt(root, baseline_src, opts.jobs, !opts.no_multipart)?;
+    let target = crate::source::adapt(root, target_src, opts.jobs, !opts.no_multipart)?;
     for side in [&baseline, &target] {
         if side.synthetic {
             eprintln!(
@@ -658,7 +610,10 @@ pub fn cmd_compare(
         similarity_threshold: threshold,
         allow_inode_match: baseline.live_inodes && target.live_inodes,
     };
-    let report = compare(&baseline.state, &target.state, &copts);
+    let mut report = compare(&baseline.state, &target.state, &copts);
+    if opts.content_only {
+        report.apply_content_only();
+    }
 
     let format = match opts.format {
         Some(f) => f,
@@ -674,12 +629,25 @@ pub fn cmd_compare(
             );
         }
         crate::report::ReportFormat::Table => {
-            print!("{}", crate::report::render_table(&report, baseline_src, target_src));
+            print!(
+                "{}",
+                crate::report::render_table(
+                    &report,
+                    baseline_src,
+                    target_src,
+                    opts.content_only
+                )
+            );
         }
         crate::report::ReportFormat::Markdown => {
             print!(
                 "{}",
-                crate::report::render_markdown(&report, baseline_src, target_src)
+                crate::report::render_markdown(
+                    &report,
+                    baseline_src,
+                    target_src,
+                    opts.content_only
+                )
             );
         }
     }

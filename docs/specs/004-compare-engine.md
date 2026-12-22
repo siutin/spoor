@@ -46,6 +46,14 @@ Within one hash group, pair candidates by:
 
 If after steps 1–2 the best pairing still has multiple equally-good candidates (a genuine tie broken only by mtime/lexicographic in a group of ≥2 copies on either side), the whole group is reported as `AMBIGUOUS` instead of `MOVED` — with all candidate paths listed. Copies vs moves are indistinguishable by hash; cairn never guesses. Downstream, the reconciler treats `AMBIGUOUS` as copy-like (safe direction: duplicates rather than relocates).
 
+### Shared with scan reconcile
+
+Steps 1–2 and the tie→AMBIGUOUS rule are implemented once in the shared `pairing` module used by both compare and scan-time reconcile — grouping (file hash; `link_target` sentinel for symlinks), cost = (inode-miss, path-distance), iterative unique-mutual-minimum commits. The engines may legitimately differ only where evidence differs:
+
+- compare's step 1 requires *both* sides to carry dev+inode; archives and manifests strip them (spec 003), so a group scan could attribute by inode continuity may go `AMBIGUOUS` here
+- compare's step 4 (`MOVED_MODIFIED` via chunk similarity, below) is compare-only — scan reconcile never emits similarity moves
+- scan-only evidence flows the other way: watch-paired renames are exact attributions compare never sees (spec 002)
+
 ## Similarity scoring (step 4, locked decision #1)
 
 Both sides must have chunk maps. Chunking is **tiered FastCDC** — parameters scale with file size so small files still yield multiple chunks and remain fuzzy-matchable:
@@ -90,7 +98,8 @@ Report consumers see `MOVED dir photos/2023 → archive/2023 (47 files)` instead
   "target": "<source descriptor>",
   "generated_at": "...",
   "summary": { "unchanged": 0, "modified": 0, "moved": 0, "moved_modified": 0,
-               "gone": 0, "introduced": 0, "ambiguous": 0 },
+               "gone": 0, "introduced": 0, "ambiguous": 0,
+               "meta_differences": 0 },
   "entries": [
     { "bucket": "moved", "type": "file", "from": "a/b.txt", "to": "c/b.txt",
       "hash": "...", "dir_aggregate": false },
@@ -103,6 +112,8 @@ Report consumers see `MOVED dir photos/2023 → archive/2023 (47 files)` instead
 ```
 
 `table` format groups by bucket with counts first; `markdown` is the same content as a report document (for attaching to issues/email).
+
+`summary.meta_differences` counts entries whose only differences are metadata (`meta_only` records — mode/uid/gid/mtime/xattrs). `--content-only` reclassifies those MODIFIED records as UNCHANGED (hash, type, and symlink-target changes still report); the count survives in `meta_differences`, and the table/markdown header notes the mode.
 
 ## Performance notes
 
