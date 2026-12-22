@@ -34,20 +34,42 @@ pub enum ArchiveKind {
     Zip,
 }
 
+/// `~` / `~/path` expands to `$HOME` when set; anything else (including a
+/// bare `~` with no HOME) is left literal so it errors like a bad path.
+fn expand_user(source: &str) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    if source == "~" {
+        return home().unwrap_or_else(|| PathBuf::from(source));
+    }
+    if let Some(rest) = source.strip_prefix("~/")
+        && let Some(home) = home()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(source)
+}
+
 /// Detection order: `ledger:`/`checkpoint:` scheme → existing dir → manifest
-/// file → archive extension → error. Relative paths resolve against `root`.
+/// file → archive extension → error.
+///
+/// User-typed paths resolve against the invocation cwd (the process start
+/// directory — `~` expands first); only `checkpoint:` resolution keys off
+/// the ledger `root`, per spec 010.
 pub fn resolve(root: &Path, source: &str) -> Result<SourceRef> {
+    let cwd = std::env::current_dir()?;
     if let Some(p) = source.strip_prefix("ledger:") {
-        return Ok(SourceRef::Ledger(root.join(p)));
+        let p = expand_user(p);
+        return Ok(SourceRef::Ledger(if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }));
     }
     if let Some(arg) = source.strip_prefix("checkpoint:") {
         return Ok(SourceRef::Checkpoint(crate::checkpoint::resolve(root, arg)?));
     }
-    let path = if Path::new(source).is_absolute() {
-        PathBuf::from(source)
-    } else {
-        root.join(source)
-    };
+    let p = expand_user(source);
+    let path = if p.is_absolute() { p } else { cwd.join(p) };
     if path.is_dir() {
         return Ok(SourceRef::Dir(path));
     }
