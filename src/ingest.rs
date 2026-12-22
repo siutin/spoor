@@ -9,6 +9,7 @@
 //!
 //! This is the only place `compare` may write to disk.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -108,7 +109,7 @@ pub fn ingest(path: &Path, kind: ArchiveKind) -> Result<ParsedManifest> {
     let content = cache.join("content");
     fs::create_dir_all(&content)?;
     match kind {
-        ArchiveKind::Zip => extract_zip(path, &content)?,
+        ArchiveKind::Zip => extract_zip(path, &content, None)?,
         _ => extract_tar(path, kind, &content)?,
     }
     let cfg = crate::config::Config::default();
@@ -136,6 +137,66 @@ pub fn ingest(path: &Path, kind: ArchiveKind) -> Result<ParsedManifest> {
 /// Used by the reconciler to read desired files directly.
 pub fn content_dir(path: &Path) -> Result<PathBuf> {
     Ok(ingest_cache_dir().join(archive_key(path)?).join("content"))
+}
+
+/// Ingest a multi-part group (spec 011 F4): parts extract into one content
+/// dir and are scanned as a single logical archive. Member paths must be
+/// disjoint across parts — an overlap means the user mixed files from
+/// different exports, and that's a hard error naming the member.
+pub fn ingest_group(paths: &[PathBuf]) -> Result<ParsedManifest> {
+    let key = group_key(paths)?;
+    let cache = ingest_cache_dir().join(&key);
+    let cached = cache.join("manifest.json");
+    let complete = cache.join("complete");
+    if complete.exists() && cached.exists() {
+        let text = fs::read_to_string(&cached)?;
+        return manifest::parse(&text);
+    }
+    if cache.exists() {
+        fs::remove_dir_all(&cache)?;
+    }
+    let content = cache.join("content");
+    fs::create_dir_all(&content)?;
+    let mut seen: HashMap<String, PathBuf> = HashMap::new();
+    for part in paths {
+        extract_zip(part, &content, Some(&mut seen))?;
+    }
+    let cfg = crate::config::Config::default();
+    let out = crate::scan::scan_tree(&content, &cfg, 0)?;
+    for w in &out.warnings {
+        eprintln!("warning: ingest: {w}");
+    }
+    let source_name = match paths.first().and_then(|p| p.file_name()) {
+        Some(n) => format!("{} (+{} parts)", n.to_string_lossy(), paths.len() - 1),
+        None => String::new(),
+    };
+    let text = manifest::manifest_json(
+        &out.state,
+        &source_name,
+        false,
+        chrono::Utc::now(),
+        Some(&source_name),
+    )?;
+    fs::write(&cached, format!("{text}\n"))?;
+    fs::write(&complete, b"")?;
+    manifest::parse(&text)
+}
+
+/// The extracted-content dir of an ingested group (after `ingest_group`
+/// ran). Used by the reconciler to read desired files directly.
+pub fn group_content_dir(paths: &[PathBuf]) -> Result<PathBuf> {
+    Ok(ingest_cache_dir().join(group_key(paths)?).join("content"))
+}
+
+/// Group cache key: BLAKE3 over the part files' bytes in part order —
+/// any reorder, missing, or altered part changes the key.
+fn group_key(paths: &[PathBuf]) -> Result<String> {
+    let mut h = blake3::Hasher::new();
+    for p in paths {
+        let mut f = fs::File::open(p)?;
+        std::io::copy(&mut f, &mut HashWriter(&mut h))?;
+    }
+    Ok(h.finalize().to_hex().to_string())
 }
 
 /// BLAKE3 hex of the archive file itself — the cache key.
@@ -310,17 +371,35 @@ fn zip_unix_time(dt: zip::DateTime) -> Option<i64> {
     }
 }
 
-fn extract_zip(path: &Path, dest: &Path) -> Result<()> {
+fn extract_zip(
+    path: &Path,
+    dest: &Path,
+    dup: Option<&mut HashMap<String, PathBuf>>,
+) -> Result<()> {
     let file = fs::File::open(path)?;
     let mut za = zip::ZipArchive::new(file)?;
     // Dir meta applied in a post-pass (see extract_tar).
     let mut dir_meta: Vec<(PathBuf, u32, i64)> = Vec::new();
+    let mut dup = dup;
     for i in 0..za.len() {
         let mut f = za
             .by_index(i)
             .map_err(|e| corrupt_member(path, &format!("member #{i}"), None, e))?;
         let name = member_name(f.name_raw());
         let Some(rel) = safe_rel(&name) else { continue };
+        // Multi-part groups must have disjoint member paths (spec 011 F4):
+        // a repeated member means the user grabbed files from different
+        // exports — hard error naming the duplicated member.
+        if let Some(dup) = dup.as_deref_mut() {
+            if let Some(first) = dup.get(&name) {
+                return Err(Error::msg(format!(
+                    "multi-part archive group: member {name} appears in both {} and {}",
+                    first.display(),
+                    path.display()
+                )));
+            }
+            dup.insert(name.clone(), path.to_path_buf());
+        }
         let out = dest.join(&rel);
         let is_dir = f.is_dir() || f.name_raw().last() == Some(&b'/');
         if is_dir {

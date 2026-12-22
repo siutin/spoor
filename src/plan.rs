@@ -258,10 +258,15 @@ pub struct DesiredSource {
 
 /// Resolve `<desired-source>` for planning — like `source::adapt`, but keeps
 /// enough detail to locate file content for RESTORE ops.
-pub fn adapt_desired(root: &Path, source: &str, jobs: usize) -> Result<DesiredSource> {
-    match crate::source::resolve(root, source)? {
+pub fn adapt_desired(
+    root: &Path,
+    source: &str,
+    jobs: usize,
+    allow_multipart: bool,
+) -> Result<DesiredSource> {
+    match crate::source::resolve(root, source, allow_multipart)? {
         crate::source::SourceRef::Ledger(dir) | crate::source::SourceRef::Dir(dir) => {
-            let a = crate::source::adapt(root, source, jobs)?;
+            let a = crate::source::adapt(root, source, jobs, allow_multipart)?;
             let dir = dir.canonicalize()?;
             Ok(DesiredSource {
                 descriptor: source.to_string(),
@@ -319,6 +324,21 @@ pub fn adapt_desired(root: &Path, source: &str, jobs: usize) -> Result<DesiredSo
                 kind: "ingest".into(),
                 path: Some(path),
                 ingest_content: Some(content.clone()),
+                state: crate::manifest::to_tree_state(&m),
+                content: ContentSource::Tree,
+                synthetic: true,
+            })
+        }
+        crate::source::SourceRef::ArchiveGroup(parts) => {
+            // Split exports are always foreign: ingest the union; content
+            // lands in the group cache dir.
+            let m = crate::ingest::ingest_group(&parts)?;
+            let content = crate::ingest::group_content_dir(&parts)?;
+            Ok(DesiredSource {
+                descriptor: source.to_string(),
+                kind: "ingest".into(),
+                path: None,
+                ingest_content: Some(content),
                 state: crate::manifest::to_tree_state(&m),
                 content: ContentSource::Tree,
                 synthetic: true,
@@ -1338,6 +1358,7 @@ pub fn write_plan(p: &PlanFile, out: &Path) -> Result<()> {
 
 pub struct PlanCmdOpts {
     pub conflict_policy: Option<String>,
+    pub no_multipart: bool,
     pub jobs: usize,
     pub json: bool,
 }
@@ -1364,8 +1385,13 @@ pub fn cmd_plan(
 
     // Baseline = the target dir adapted as a source (ledger if present);
     // the desired arg resolves like compare's sources (relative to --root).
-    let baseline = crate::source::adapt(&target, target.to_str().unwrap_or("."), opts.jobs)?;
-    let desired = adapt_desired(_root, desired_src, opts.jobs)?;
+    let baseline = crate::source::adapt(
+        &target,
+        target.to_str().unwrap_or("."),
+        opts.jobs,
+        !opts.no_multipart,
+    )?;
+    let desired = adapt_desired(_root, desired_src, opts.jobs, !opts.no_multipart)?;
     if desired.synthetic {
         eprintln!(
             "note: {} ingested via synthetic manifest (foreign archive)",

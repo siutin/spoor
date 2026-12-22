@@ -92,7 +92,7 @@ impl VerifyReport {
 
 /// `cairn verify <source>`
 pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
-    match crate::source::resolve(root, source)? {
+    match crate::source::resolve(root, source, true)? {
         SourceRef::Archive(path, kind) => verify_archive(&path, kind, json, quiet),
         SourceRef::Dir(dir) | SourceRef::Ledger(dir) => verify_live(&dir, jobs, json, quiet),
         SourceRef::Manifest(path) | SourceRef::Checkpoint(path) => Err(Error::usage(format!(
@@ -100,6 +100,24 @@ pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: boo
              (compare-only source)",
             path.display()
         ))),
+        SourceRef::ArchiveGroup(parts) => {
+            // Split exports are always foreign (spec 011 F4): their
+            // manifest is synthetic — verify is meaningless (spec 003).
+            let msg = format!(
+                "{}: multi-part group has no embedded manifest — \
+                 verify is meaningless for synthetic manifests",
+                parts[0].display()
+            );
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&json!({"synthetic": true, "note": msg}))?
+                );
+            } else if !quiet {
+                println!("{msg}");
+            }
+            Ok(0)
+        }
     }
 }
 

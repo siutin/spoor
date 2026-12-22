@@ -637,6 +637,7 @@ pub struct CompareCmdOpts {
     pub format: Option<crate::report::ReportFormat>,
     pub threshold: Option<f64>,
     pub content_only: bool,
+    pub no_multipart: bool,
     pub jobs: usize,
     pub json: bool,
 }
@@ -651,8 +652,8 @@ pub fn cmd_compare(
     target_src: &str,
     opts: &CompareCmdOpts,
 ) -> crate::error::Result<i32> {
-    let baseline = crate::source::adapt(root, baseline_src, opts.jobs)?;
-    let target = crate::source::adapt(root, target_src, opts.jobs)?;
+    let baseline = crate::source::adapt(root, baseline_src, opts.jobs, !opts.no_multipart)?;
+    let target = crate::source::adapt(root, target_src, opts.jobs, !opts.no_multipart)?;
     for side in [&baseline, &target] {
         if side.synthetic {
             eprintln!(

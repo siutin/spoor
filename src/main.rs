@@ -133,6 +133,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             format,
             similarity_threshold,
             content_only,
+            no_multipart,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             compare::cmd_compare(
@@ -143,6 +144,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                     format: *format,
                     threshold: *similarity_threshold,
                     content_only: *content_only,
+                    no_multipart: *no_multipart,
                     jobs,
                     json: cli.json,
                 },
@@ -153,6 +155,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             to,
             output,
             conflict_policy,
+            no_multipart,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             plan::cmd_plan(
@@ -162,6 +165,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                 output.as_deref(),
                 &plan::PlanCmdOpts {
                     conflict_policy: conflict_policy.clone(),
+                    no_multipart: *no_multipart,
                     jobs,
                     json: cli.json,
                 },
