@@ -69,6 +69,9 @@ pub enum Commands {
     },
 
     /// Chronological windowed history: one section per scan (spec 012).
+    /// Event lines carry the file's own mtime (`MM-DD HH:MM` local) —
+    /// for a pure move that's the content's last write, not when the
+    /// move happened (spec 015).
     Timeline {
         /// Only events whose path (or old_path, for moves) is under this
         /// prefix; summary counts reflect the filtered set.

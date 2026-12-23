@@ -76,6 +76,9 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
     // hash-changed scan moves never touches the checkpoint files.
     let mut ckpt_index: Option<BTreeMap<i64, PathBuf>> = None;
     let mut ckpt_cache: HashMap<i64, Option<ParsedManifest>> = HashMap::new();
+    // Entries-table fallback for spec-015 mtime resolution — loaded once,
+    // on the first event whose checkpoint can't supply an mtime.
+    let mut entries_state: Option<crate::ledger::PrevState> = None;
     let mut windows: Vec<Window> = Vec::new();
     for s in &scans {
         if lo.is_some_and(|lo| s.id < lo) || hi.is_some_and(|hi| s.id > hi) {
@@ -92,10 +95,10 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
         // Corroborate hash-changed move attributions against the
         // before/after checkpoints (spec 014) — read-only; the recorded
         // events themselves are never touched.
-        let display = if opts.no_corroborate || baseline {
+        let prev_scan = scans.iter().rev().find(|x| x.id < s.id).map(|x| x.id);
+        let mut display = if opts.no_corroborate || baseline {
             events.iter().map(DisplayEv::raw).collect()
         } else {
-            let prev_scan = scans.iter().rev().find(|x| x.id < s.id).map(|x| x.id);
             let mut display = Vec::with_capacity(events.len());
             for e in &events {
                 if !needs_corroboration(e) {
@@ -125,6 +128,44 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
             }
             display
         };
+        // Resolve each line's displayed timestamp: the file's own mtime
+        // (spec 015). After-state kinds (create/modify/move/meta/link)
+        // read the scan-k checkpoint — the state that scan recorded —
+        // then the live entries table; deletes read the before-window
+        // checkpoint, then the tombstone record. Missing evidence falls
+        // back to the event's own ts; never a display error.
+        for d in &mut display {
+            let delete = d.kind == "delete";
+            let ckpt_scan = if delete { prev_scan } else { Some(s.id) };
+            if let Some(cs) = ckpt_scan {
+                let index = match &ckpt_index {
+                    Some(i) => i,
+                    None => ckpt_index.insert(checkpoint_index(root)?),
+                };
+                d.mtime = ckpt_mtime(index, &mut ckpt_cache, cs, &d.path);
+            }
+            if d.mtime.is_none() {
+                let st = match &entries_state {
+                    Some(st) => st,
+                    None => entries_state.insert(ledger.load_entries()?),
+                };
+                d.mtime = if delete {
+                    st.tombstones.get(&d.path)
+                } else {
+                    st.present.get(&d.path)
+                }
+                .map(|e| e.mtime);
+            }
+        }
+        // Chronological within the window: (displayed ts, id) ascending —
+        // a corroboration delete+create pair shares one (ts, id), and the
+        // stable sort keeps delete first (spec 015).
+        display.sort_by(|a, b| {
+            a.shown_ts()
+                .partial_cmp(&b.shown_ts())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.id.cmp(&b.id))
+        });
         windows.push(Window {
             scan_id: s.id,
             ts: s.ts,
@@ -154,6 +195,16 @@ struct Window {
 /// row; an uncorroborated move is emitted as its honest delete+create
 /// pair, so `kind`/`old_path` may differ from what the ledger holds.
 struct DisplayEv {
+    /// Event identity — the (displayed ts, id) chronological sort key
+    /// (spec 015) and the JSON ts.
+    id: i64,
+    /// Event record time — JSON "ts" and the display fallback when no
+    /// file mtime is recoverable.
+    ts: f64,
+    /// The file's own mtime (spec 015) resolved at display time: after-
+    /// state entry for create/modify/move/meta/link, tombstone for
+    /// delete; None means "fall back to ts" (JSON mtime: null).
+    mtime: Option<f64>,
     kind: String,
     path: String,
     old_path: Option<String>,
@@ -172,6 +223,9 @@ struct DisplayEv {
 impl DisplayEv {
     fn raw(e: &EventRow) -> Self {
         DisplayEv {
+            id: e.id,
+            ts: e.ts,
+            mtime: None,
             kind: e.kind.clone(),
             path: e.path.clone(),
             old_path: e.old_path.clone(),
@@ -181,6 +235,12 @@ impl DisplayEv {
             note: None,
             corroboration: None,
         }
+    }
+
+    /// What the line prefix and (ts, id) sort key use: the resolved file
+    /// mtime, else the event's own record time (spec 015 fallback).
+    fn shown_ts(&self) -> f64 {
+        self.mtime.unwrap_or(self.ts)
     }
 }
 
@@ -226,6 +286,28 @@ fn checkpoint_index(root: &Path) -> Result<BTreeMap<i64, PathBuf>> {
         .into_iter()
         .map(|f| (f.scan_id, f.path))
         .collect())
+}
+
+/// Path → mtime inside a scan's checkpoint manifest — the timestamp the
+/// spec-015 display layer prefers (scan-k checkpoint = state after scan
+/// k; the before-window checkpoint for deletes). None when the scan has
+/// no readable checkpoint or the path isn't in it.
+fn ckpt_mtime(
+    index: &BTreeMap<i64, PathBuf>,
+    cache: &mut HashMap<i64, Option<ParsedManifest>>,
+    scan_id: i64,
+    path: &str,
+) -> Option<f64> {
+    if !load_checkpoint(index, cache, scan_id) {
+        return None;
+    }
+    cache[&scan_id]
+        .as_ref()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|e| e.path == path)
+        .map(|e| e.mtime)
 }
 
 /// Load (and cache) a scan's checkpoint manifest. False when the file is
@@ -292,6 +374,9 @@ fn corroborate_move(
 fn delete_create_pair(e: &EventRow, corr: Value, note: &str) -> Vec<DisplayEv> {
     vec![
         DisplayEv {
+            id: e.id,
+            ts: e.ts,
+            mtime: None,
             kind: "delete".into(),
             path: e.old_path.clone().unwrap_or_default(),
             old_path: None,
@@ -302,6 +387,9 @@ fn delete_create_pair(e: &EventRow, corr: Value, note: &str) -> Vec<DisplayEv> {
             corroboration: Some(corr.clone()),
         },
         DisplayEv {
+            id: e.id,
+            ts: e.ts,
+            mtime: None,
             kind: "create".into(),
             path: e.path.clone(),
             old_path: None,
@@ -452,15 +540,16 @@ fn net_events(events: Vec<EventRow>) -> Vec<EventRow> {
     slots.into_iter().flatten().collect()
 }
 
-/// Display lines for one window: per-event lines in recorded order, with
-/// ≥COLLAPSE_MIN-member dir-move groups folded into
+/// Display lines for one window: per-event lines in (shown ts, id)
+/// order, each prefixed with its `MM-DD HH:MM` (local) file-mtime stamp
+/// (spec 015), with ≥COLLAPSE_MIN-member dir-move groups folded into
 /// `MOVE dirA → dirB  (dir, N entries)` (unless --no-collapse). The
 /// grouping is compare's own rule via `collapse_dir_moves`: candidate
 /// dirs are every ancestor of a moved `from`, outermost first, so a
 /// coherent subtree relocation reports as its renamed dir pair.
 fn event_lines(events: &[DisplayEv], no_collapse: bool) -> Vec<String> {
     let mut collapsed_members: HashSet<usize> = HashSet::new();
-    let mut group_at: BTreeMap<usize, (String, String, u64)> = BTreeMap::new();
+    let mut group_at: BTreeMap<usize, (String, String, u64, f64)> = BTreeMap::new();
     if !no_collapse {
         let mut dirs: Vec<String> = Vec::new();
         let mut moves: Vec<(String, String)> = Vec::new();
@@ -501,7 +590,14 @@ fn event_lines(events: &[DisplayEv], no_collapse: bool) -> Vec<String> {
             c >= COLLAPSE_MIN
         }) {
             let first = g.members.iter().map(|i| move_idx[*i]).min().unwrap_or(0);
-            group_at.insert(first, (g.from_dir, g.to_dir, g.members.len() as u64));
+            // The collapse line takes its earliest member's displayed
+            // timestamp (spec 015).
+            let ts = g
+                .members
+                .iter()
+                .map(|i| events[move_idx[*i]].shown_ts())
+                .fold(f64::INFINITY, f64::min);
+            group_at.insert(first, (g.from_dir, g.to_dir, g.members.len() as u64, ts));
             for i in g.members {
                 collapsed_members.insert(move_idx[i]);
             }
@@ -511,15 +607,18 @@ fn event_lines(events: &[DisplayEv], no_collapse: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for (i, e) in events.iter().enumerate() {
         if collapsed_members.contains(&i) {
-            if let Some((from_dir, to_dir, n)) = group_at.remove(&i) {
-                lines.push(format!("  MOVE   {from_dir} → {to_dir}  (dir, {n} entries)"));
+            if let Some((from_dir, to_dir, n, ts)) = group_at.remove(&i) {
+                lines.push(format!(
+                    "{}  MOVE   {from_dir} → {to_dir}  (dir, {n} entries)",
+                    md_hm(ts)
+                ));
             }
             continue;
         }
         let kind = e.kind.to_uppercase();
         let mut line = match e.old_path.as_deref() {
-            Some(old) => format!("  {kind:<7}{old} → {}", e.path),
-            None => format!("  {kind:<7}{}", e.path),
+            Some(old) => format!("{}  {kind:<7}{old} → {}", md_hm(e.shown_ts()), e.path),
+            None => format!("{}  {kind:<7}{}", md_hm(e.shown_ts()), e.path),
         };
         if let Some(sfx) = &e.suffix {
             line.push_str(&format!("  ({sfx})"));
@@ -566,6 +665,20 @@ fn summary_text(c: &BTreeMap<&'static str, usize>) -> String {
         }
     }
     parts.join(", ")
+}
+
+/// `MM-DD HH:MM` in local time — the per-event line prefix (spec 015).
+/// The window header carries the date context.
+fn md_hm(ts: f64) -> String {
+    let secs = ts as i64;
+    let nanos = ((ts - secs as f64) * 1e9) as u32;
+    chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| format!("{ts}"))
 }
 
 fn iso(ts: f64) -> String {
@@ -628,6 +741,8 @@ fn print_json(windows: &[Window]) -> Result<()> {
                 "counts": counts_obj,
                 "events": w.display.iter().map(|e| {
                     let mut o = json!({
+                        "ts": e.ts,
+                        "mtime": e.mtime,
                         "kind": e.kind,
                         "path": e.path,
                         "old_path": e.old_path,
