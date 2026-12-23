@@ -95,10 +95,6 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
         let display = if opts.no_corroborate || baseline {
             events.iter().map(DisplayEv::raw).collect()
         } else {
-            if events.iter().any(needs_corroboration) && ckpt_index.is_none() {
-                ckpt_index = Some(checkpoint_index(root)?);
-            }
-            let index = ckpt_index.get_or_insert_with(BTreeMap::new);
             let prev_scan = scans.iter().rev().find(|x| x.id < s.id).map(|x| x.id);
             let mut display = Vec::with_capacity(events.len());
             for e in &events {
@@ -106,6 +102,13 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
                     display.push(DisplayEv::raw(e));
                     continue;
                 }
+                // Build the checkpoint index on first actual need — doing
+                // it unconditionally would poison ckpt_index with an
+                // empty map for windows that have nothing to corroborate.
+                let index = match &ckpt_index {
+                    Some(i) => i,
+                    None => ckpt_index.insert(checkpoint_index(root)?),
+                };
                 let verdict = match prev_scan {
                     Some(pid) => corroborate_move(
                         index,
@@ -189,6 +192,11 @@ enum Corr {
     /// positive; renders as DELETE + CREATE. Carries the recomputed score
     /// when it was computable.
     Uncorroborated(Option<f64>),
+    /// The before-checkpoint exists but doesn't contain the source path —
+    /// the source was already gone before the window opened, so the move
+    /// was impossible (spec 014a: positive evidence, e.g. a lingering
+    /// tombstone paired via inode reuse). Renders as DELETE + CREATE.
+    Impossible,
     /// Checkpoint evidence missing — render the raw move, flagged.
     Unavailable,
 }
@@ -240,7 +248,10 @@ fn load_checkpoint(
 /// Recompute a recorded hash-changed move's chunk overlap: the `from`
 /// path's chunks in the checkpoint before the move's scan vs the `to`
 /// path's chunks in that scan's checkpoint, at compare's moved_modified
-/// standard (spec 014 — pure reads, nothing is written).
+/// standard (spec 014 — pure reads, nothing is written). Impossibility
+/// (spec 014a) is checked before similarity: an existing before-checkpoint
+/// that lacks the source path proves the move could not have happened in
+/// this window; `(uncorroborated)` is only for a missing before-checkpoint.
 fn corroborate_move(
     index: &BTreeMap<i64, PathBuf>,
     cache: &mut HashMap<i64, Option<ParsedManifest>>,
@@ -250,7 +261,7 @@ fn corroborate_move(
     to: &str,
     threshold: f64,
 ) -> Corr {
-    if !load_checkpoint(index, cache, prev_scan) || !load_checkpoint(index, cache, cur_scan) {
+    if !load_checkpoint(index, cache, prev_scan) {
         return Corr::Unavailable;
     }
     let find = |m: &ParsedManifest, p: &str| {
@@ -260,8 +271,14 @@ fn corroborate_move(
             .and_then(|e| e.to_entry())
     };
     let before = cache[&prev_scan].as_ref().unwrap();
+    let Some(b) = find(before, from) else {
+        return Corr::Impossible;
+    };
+    if !load_checkpoint(index, cache, cur_scan) {
+        return Corr::Unavailable;
+    }
     let after = cache[&cur_scan].as_ref().unwrap();
-    let (Some(b), Some(t)) = (find(before, from), find(after, to)) else {
+    let Some(t) = find(after, to) else {
         return Corr::Unavailable;
     };
     match crate::pairing::corroborated_similarity(&b, &t, threshold) {
@@ -270,10 +287,37 @@ fn corroborate_move(
     }
 }
 
-/// Map a corroboration verdict to rendered events (spec 014):
+/// The honest rendering for a move that didn't happen: DELETE of the old
+/// path + CREATE of the new, each carrying `note` (specs 014/014a).
+fn delete_create_pair(e: &EventRow, corr: Value, note: &str) -> Vec<DisplayEv> {
+    vec![
+        DisplayEv {
+            kind: "delete".into(),
+            path: e.old_path.clone().unwrap_or_default(),
+            old_path: None,
+            hash: None,
+            source: e.source.clone(),
+            suffix: Some(note.to_string()),
+            note: Some(note.to_string()),
+            corroboration: Some(corr.clone()),
+        },
+        DisplayEv {
+            kind: "create".into(),
+            path: e.path.clone(),
+            old_path: None,
+            hash: e.hash.clone(),
+            source: e.source.clone(),
+            suffix: Some(note.to_string()),
+            note: Some(note.to_string()),
+            corroboration: Some(corr),
+        },
+    ]
+}
+
+/// Map a corroboration verdict to rendered events (specs 014/014a):
 /// corroborated stays a MOVE with the score; unavailable stays a MOVE
-/// flagged `(uncorroborated)`; uncorroborated becomes DELETE + CREATE,
-/// each tagged `move attribution uncorroborated`.
+/// flagged `(uncorroborated)`; uncorroborated and impossible become
+/// DELETE + CREATE, each tagged with the case's note.
 fn corroborated_events(e: &EventRow, verdict: Corr) -> Vec<DisplayEv> {
     match verdict {
         Corr::Corroborated(s) => {
@@ -288,32 +332,16 @@ fn corroborated_events(e: &EventRow, verdict: Corr) -> Vec<DisplayEv> {
             d.corroboration = Some(json!({"similarity": null, "verdict": "unavailable"}));
             vec![d]
         }
-        Corr::Uncorroborated(s) => {
-            let corr = json!({"similarity": s, "verdict": "uncorroborated"});
-            let note = "move attribution uncorroborated".to_string();
-            vec![
-                DisplayEv {
-                    kind: "delete".into(),
-                    path: e.old_path.clone().unwrap_or_default(),
-                    old_path: None,
-                    hash: None,
-                    source: e.source.clone(),
-                    suffix: Some(note.clone()),
-                    note: Some(note.clone()),
-                    corroboration: Some(corr.clone()),
-                },
-                DisplayEv {
-                    kind: "create".into(),
-                    path: e.path.clone(),
-                    old_path: None,
-                    hash: e.hash.clone(),
-                    source: e.source.clone(),
-                    suffix: Some(note.clone()),
-                    note: Some(note),
-                    corroboration: Some(corr),
-                },
-            ]
-        }
+        Corr::Uncorroborated(s) => delete_create_pair(
+            e,
+            json!({"similarity": s, "verdict": "uncorroborated"}),
+            "move attribution uncorroborated",
+        ),
+        Corr::Impossible => delete_create_pair(
+            e,
+            json!({"similarity": null, "verdict": "impossible"}),
+            "move impossible: source absent before window",
+        ),
     }
 }
 

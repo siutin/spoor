@@ -61,3 +61,24 @@ it against checkpoint data:
 5. --no-corroborate shows raw events in all cases.
 6. JSON schema fields present; verdict values correct.
 7. Existing timeline/compare tests unchanged.
+
+## Amendment 014a: impossible-move verdict
+
+The corroboration verdict matrix is refined. When the before-checkpoint
+(scan k−1) **exists but does not contain the move's source path at all**, the
+move was impossible within that window — the source was already gone before it
+began (observed in production: the source was legitimately deleted in scan 3,
+then scan 4's pre-fix binary paired a new file against its lingering tombstone
+via inode reuse). This is positive evidence of impossibility, not missing
+evidence. Render DELETE+CREATE with the note `(move impossible: source absent
+before window)` and count as deleted/created — same rendering consequence as
+the below-threshold case, distinct note text.
+
+Precedence: impossible-move check runs **before** similarity scoring; the
+missing-checkpoint `(uncorroborated)` branch applies only when the
+before-checkpoint itself is absent. When the before-checkpoint exists and
+contains the source, similarity scoring proceeds as originally spec'd.
+
+Tests: fixture mirroring the production case — source created in scan k−2,
+deleted in scan k−1, move event injected in scan k ⇒ DELETE+CREATE with the
+impossibility note; checkpoint-missing case still yields `(uncorroborated)`.

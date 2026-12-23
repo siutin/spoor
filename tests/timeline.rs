@@ -485,3 +485,75 @@ fn no_corroborate_shows_raw_events() {
     assert_eq!(evs.len(), 1, "{evs:?}");
     assert_eq!(evs[0]["kind"], "move");
 }
+
+/// Spec 014a: the before-checkpoint exists but doesn't contain the move's
+/// source — positive evidence the move was impossible, not missing
+/// evidence. Mirrors production: source created in scan 1, legitimately
+/// deleted in scan 2 (so checkpoint 2 lacks it), then a pre-fix scan 3
+/// paired a new file against its lingering tombstone via inode reuse.
+/// Renders DELETE+CREATE with the impossibility note; the similar-looking
+/// missing-checkpoint case still yields `(uncorroborated)` — see
+/// `missing_checkpoint_flags_unavailable`.
+#[test]
+fn impossible_move_renders_as_delete_create_with_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("page.html"), blob(0, 116_651)).unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 2: the source is legitimately deleted — checkpoint 2 exists
+    // and proves 'page.html' was gone before scan 3's window opened.
+    std::fs::remove_file(root.join("page.html")).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 3: a new file lands on the recycled inode; inject the pre-013
+    // move event a recycled-inode pairing would have recorded.
+    std::fs::write(root.join("notes.md"), blob(7_968, 7_968)).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    sql(
+        &root,
+        "DELETE FROM events WHERE scan_id=3 AND kind='create'",
+    );
+    sql(
+        &root,
+        "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
+         VALUES (3, strftime('%s','now'), 'move', 'notes.md', 'page.html', NULL,
+                 '{\"inode\":42,\"path_distance\":1,\"hash_changed\":true}', 'scan')",
+    );
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 3 window: no MOVE at all — impossible trumps similarity.
+    let w3 = out.split("scan 3").nth(1).expect("{out}");
+    assert!(!w3.contains("MOVE"), "{w3}");
+    assert!(
+        w3.contains("DELETE page.html  (move impossible: source absent before window)"),
+        "{w3}"
+    );
+    assert!(
+        w3.contains("CREATE notes.md  (move impossible: source absent before window)"),
+        "{w3}"
+    );
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let w3 = &w[2];
+    assert_eq!(w3["counts"]["moved"], 0, "{w3}");
+    assert_eq!(w3["counts"]["deleted"], 1, "{w3}");
+    assert_eq!(w3["counts"]["created"], 1, "{w3}");
+    let evs = w3["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert_eq!(evs[0]["kind"], "delete");
+    assert_eq!(evs[0]["path"], "page.html");
+    assert_eq!(evs[1]["kind"], "create");
+    assert_eq!(evs[1]["path"], "notes.md");
+    for ev in evs {
+        assert_eq!(ev["corroboration"]["verdict"], "impossible", "{ev}");
+        assert_eq!(
+            ev["note"], "move impossible: source absent before window",
+            "{ev}"
+        );
+    }
+}
