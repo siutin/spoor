@@ -49,8 +49,10 @@ for each member, sorted by (name, index-of-occurrence):
   documented; the remedy for ledgers built from replayable sources (zips) is
   a rebuild, which the owner can do for example-vault — out of scope for this
   spec, but the migration note must appear in the user guide.
-- Scan does not re-chunk unchanged files (mtime+size+inode fast path), so
-  the upgrade wave hits each office file exactly once per tree.
+Note: the implementation has no mtime/size fast path — scan rehashes
+everything (locked decision #4). The upgrade wave is still once per file:
+after the first post-upgrade scan the cz1 hash is what the ledger records,
+so subsequent scans compare equal. Harmless but slower on huge trees.
 
 ## Size/cost guardrails
 
