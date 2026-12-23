@@ -434,7 +434,9 @@ impl Ledger {
                 kind: r.get(3)?,
                 path: r.get(4)?,
                 old_path: r.get(5)?,
-                hash: r.get(6)?,
+                hash: r
+                    .get::<_, Option<String>>(6)?
+                    .map(|h| crate::hash::retrofit_tag(&h)),
                 detail: r.get(7)?,
                 source: r.get(8)?,
             })
@@ -508,7 +510,10 @@ fn row_to_entry(r: &rusqlite::Row) -> rusqlite::Result<(Entry, bool)> {
         Entry {
             path: r.get(0)?,
             etype: EntryType::parse(&r.get::<_, String>(1)?).unwrap_or(EntryType::File),
-            hash: r.get(2)?,
+            // Untagged hashes predate the algo tags — raw b3 (spec 016).
+            hash: r
+                .get::<_, Option<String>>(2)?
+                .map(|h| crate::hash::retrofit_tag(&h)),
             size: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
             mode: r.get::<_, i64>(4)? as u32,
             uid: r.get::<_, i64>(5)? as u32,

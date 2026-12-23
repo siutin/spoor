@@ -79,6 +79,11 @@ pub(crate) fn corroborated_similarity(b: &Entry, t: &Entry, threshold: f64) -> O
 /// verdict use `corroborated_similarity`; `cairn timeline` uses this to
 /// report the recomputed score of a recorded move (spec 014).
 pub(crate) fn overlap_score(b: &Entry, t: &Entry) -> Option<f64> {
+    // Cross-tag content is never equal and never similar (spec 016):
+    // a b3: chunk map and a cz1: chunk map describe different streams.
+    if !crate::hash::same_algo(b.hash.as_deref(), t.hash.as_deref()) {
+        return None;
+    }
     let (Some(b_chunks), Some(b_size)) = (&b.chunks, b.size) else {
         return None;
     };

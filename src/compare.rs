@@ -381,6 +381,10 @@ fn pair_similar(
             if !te.etype.carries_content() || t_chunks.is_empty() {
                 continue;
             }
+            // Cross-tag content never similarity-matches (spec 016).
+            if !crate::hash::same_algo(be.hash.as_deref(), te.hash.as_deref()) {
+                continue;
+            }
             if !crate::pairing::size_compatible(b_size, t_size) {
                 continue;
             }

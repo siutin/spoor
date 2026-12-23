@@ -27,23 +27,23 @@
       "bucket": "unchanged",
       "type": "file",
       "path": "same.txt",
-      "hash": "8f5f79506d85d1a701be2cb38fdc2d10379523a970a4fe10edc75162d4c522a5"
+      "hash": "b3:8f5f79506d85d1a701be2cb38fdc2d10379523a970a4fe10edc75162d4c522a5"
     },
     {
       "bucket": "modified",
       "type": "file",
       "path": "edit.txt",
-      "hash": "87b86a9f9e06007dc88bef0b92d8f046e2795cbdb25c211a4f2326570e2b820c",
-      "hash_from": "87b86a9f9e06007dc88bef0b92d8f046e2795cbdb25c211a4f2326570e2b820c",
-      "hash_to": "79d1d8da0b625035cdbfc9d51841030861b9f4cf7c5abbe442a8d13efc352170"
+      "hash": "b3:87b86a9f9e06007dc88bef0b92d8f046e2795cbdb25c211a4f2326570e2b820c",
+      "hash_from": "b3:87b86a9f9e06007dc88bef0b92d8f046e2795cbdb25c211a4f2326570e2b820c",
+      "hash_to": "b3:79d1d8da0b625035cdbfc9d51841030861b9f4cf7c5abbe442a8d13efc352170"
     },
     {
       "bucket": "modified",
       "type": "file",
       "path": "meta.txt",
-      "hash": "57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
-      "hash_from": "57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
-      "hash_to": "57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
+      "hash": "b3:57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
+      "hash_from": "b3:57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
+      "hash_to": "b3:57774b358d0b45fd4708696415940ae4a92d733cf61150e6d8b0fd780c9d1dd4",
       "meta_only": true,
       "meta_fields": [
         "mode"
@@ -54,7 +54,7 @@
       "type": "file",
       "from": "mv/old.txt",
       "to": "mv/new.txt",
-      "hash": "800bf4f897cc41ddd6c4522d3eae5f728b514f5fc3b1747ed4b0a434c9b6c8c6"
+      "hash": "b3:800bf4f897cc41ddd6c4522d3eae5f728b514f5fc3b1747ed4b0a434c9b6c8c6"
     },
     {
       "bucket": "moved",
@@ -69,8 +69,8 @@
       "type": "file",
       "from": "mm/old.bin",
       "to": "mm/new.bin",
-      "hash_from": "b4531582bfce0936213603705caa095f6567fb35acbb2a403536e9d9e0e8b0e6",
-      "hash_to": "36f599fd4bcba7096f8cce53c8948ea789c7097414050c265062369d7d49c705",
+      "hash_from": "b3:b4531582bfce0936213603705caa095f6567fb35acbb2a403536e9d9e0e8b0e6",
+      "hash_to": "b3:36f599fd4bcba7096f8cce53c8948ea789c7097414050c265062369d7d49c705",
       "similarity": 0.952465208747515
     },
     {
@@ -82,7 +82,7 @@
       "bucket": "gone",
       "type": "file",
       "path": "gone.txt",
-      "hash": "a8b6a164fee7439469aab7cfde8d3b27f73219cee3532ef311d22d25cf66ed61"
+      "hash": "b3:a8b6a164fee7439469aab7cfde8d3b27f73219cee3532ef311d22d25cf66ed61"
     },
     {
       "bucket": "introduced",
@@ -93,12 +93,12 @@
       "bucket": "introduced",
       "type": "file",
       "path": "new.txt",
-      "hash": "10f8ceb91cf98af34f79cb000f4c60ce3967a2b11b14e0f32eef36ee8e21209e"
+      "hash": "b3:10f8ceb91cf98af34f79cb000f4c60ce3967a2b11b14e0f32eef36ee8e21209e"
     },
     {
       "bucket": "ambiguous",
       "type": "file",
-      "hash": "68f4ac376e53ac8e83d48fd9e37590e03e4700d5977e4d7fbeabcc17708f1d6a",
+      "hash": "b3:68f4ac376e53ac8e83d48fd9e37590e03e4700d5977e4d7fbeabcc17708f1d6a",
       "candidates_from": [
         "dup.txt"
       ],

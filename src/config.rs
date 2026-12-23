@@ -18,6 +18,9 @@ pub struct Config {
     pub similarity_threshold: f64,
     /// gitignore-style globs excluded from scanning. `.cairn` is always ignored.
     pub ignore: Vec<String>,
+    /// Compressed-size cap for canonical zip hashing in bytes (spec 016):
+    /// zips above it hash as raw bytes. 0 disables canonical hashing.
+    pub canonical_max_size: u64,
     pub cdc: CdcConfig,
     pub reconcile: ReconcileConfig,
     pub watcher: WatcherConfig,
@@ -51,6 +54,7 @@ impl Default for Config {
             hash_algo: "blake3".to_string(),
             similarity_threshold: 0.5,
             ignore: Vec::new(),
+            canonical_max_size: 512 * 1024 * 1024,
             cdc: CdcConfig::default(),
             reconcile: ReconcileConfig::default(),
             watcher: WatcherConfig::default(),
@@ -85,6 +89,10 @@ similarity_threshold = 0.5
 
 # gitignore-style globs excluded from scanning (".cairn" is always ignored).
 ignore = []
+
+# Compressed-size cap (bytes) for canonical zip hashing: zips above it
+# hash as raw bytes; 0 disables canonical hashing entirely.
+canonical_max_size = 536870912
 
 # Conflict resolution default for `cairn plan`/`apply` (P3).
 [reconcile]
