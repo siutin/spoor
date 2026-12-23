@@ -557,3 +557,228 @@ fn impossible_move_renders_as_delete_create_with_note() {
         );
     }
 }
+
+// ---------- spec 015: per-event file-mtime stamps, chronological order ----------
+
+/// The `MM-DD HH:MM` (local) a unix ts renders as — the same conversion
+/// the display layer performs.
+fn md_hm_local(ts: f64) -> String {
+    let secs = ts as i64;
+    let nanos = ((ts - secs as f64) * 1e9) as u32;
+    chrono::DateTime::from_timestamp(secs, nanos)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format("%m-%d %H:%M")
+        .to_string()
+}
+
+fn set_mtime(root: &Path, rel: &str, ts: f64) {
+    let secs = ts.trunc() as i64;
+    let nanos = ((ts - secs as f64) * 1e9) as u32;
+    filetime::set_file_mtime(
+        root.join(rel),
+        filetime::FileTime::from_unix_time(secs, nanos),
+    )
+    .unwrap();
+}
+
+/// Spec 015 tests 1+2+5: create/modify lines carry the file's own mtime
+/// (`MM-DD HH:MM`), not the scan time; a window orders by that mtime even
+/// when event ids were inserted in a different order; JSON carries both
+/// `ts` (event record) and `mtime`.
+#[test]
+fn event_lines_show_file_mtime_and_sort_by_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+
+    // Minute-aligned mtimes. Path order (event id order) is aa < mm < zz,
+    // but mtime order is zz < mm < aa — display must follow mtime.
+    let m1 = 1_735_699_200.0;
+    let m2 = m1 + 120.0;
+    let m3 = m1 + 240.0;
+    std::fs::write(root.join("zz_early.txt"), b"early\n").unwrap();
+    std::fs::write(root.join("mm_mid.txt"), b"mid\n").unwrap();
+    std::fs::write(root.join("aa_late.txt"), b"late\n").unwrap();
+    set_mtime(&root, "zz_early.txt", m1);
+    set_mtime(&root, "mm_mid.txt", m2);
+    set_mtime(&root, "aa_late.txt", m3);
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    let s2 = &out[out.find("scan 2 ·").unwrap()..];
+    let line = |p: &str| -> String {
+        s2.lines()
+            .find(|l| l.contains(p))
+            .unwrap_or_else(|| panic!("{p} missing: {s2}"))
+            .to_string()
+    };
+    // The file's mtime, not the scan's observation time.
+    assert!(line("zz_early.txt").starts_with(&md_hm_local(m1)), "{s2}");
+    assert!(line("mm_mid.txt").starts_with(&md_hm_local(m2)), "{s2}");
+    assert!(line("aa_late.txt").starts_with(&md_hm_local(m3)), "{s2}");
+    let pos = |p: &str| s2.find(p).unwrap();
+    assert!(
+        pos("zz_early.txt") < pos("mm_mid.txt") && pos("mm_mid.txt") < pos("aa_late.txt"),
+        "{s2}"
+    );
+
+    // JSON: ts is the event record time; mtime is the file's own.
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    let paths: Vec<&str> = evs.iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["zz_early.txt", "mm_mid.txt", "aa_late.txt"], "{evs:?}");
+    for (ev, want) in evs.iter().zip([m1, m2, m3]) {
+        assert_eq!(ev["mtime"].as_f64().unwrap(), want, "{ev}");
+        assert!(ev["ts"].as_f64().unwrap() > m3, "{ev}");
+    }
+
+    // A modify event shows the new content's mtime.
+    std::fs::write(root.join("mm_mid.txt"), b"mid v2\n").unwrap();
+    let m4 = m1 + 480.0;
+    set_mtime(&root, "mm_mid.txt", m4);
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    let s3 = &out[out.find("scan 3 ·").unwrap()..];
+    assert!(
+        s3.contains(&format!("{}  MODIFY mm_mid.txt", md_hm_local(m4))),
+        "{s3}"
+    );
+}
+
+/// Spec 015 test 3: a delete line shows the tombstoned entry's last-known
+/// mtime — when the file was last written before it died.
+#[test]
+fn delete_line_shows_tombstone_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
+    let md = 1_735_612_800.0;
+    std::fs::write(root.join("gone.txt"), b"gone\n").unwrap();
+    set_mtime(&root, "gone.txt", md);
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    let s2 = &out[out.find("scan 2 ·").unwrap()..];
+    assert!(
+        s2.contains(&format!("{}  DELETE gone.txt", md_hm_local(md))),
+        "{s2}"
+    );
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    let del = evs.iter().find(|e| e["kind"] == "delete").expect("{evs:?}");
+    assert_eq!(del["mtime"].as_f64().unwrap(), md, "{del}");
+}
+
+/// Spec 015 test 4: no checkpoint or entry mtime recoverable → the
+/// event's own ts is displayed, and JSON mtime is null.
+#[test]
+fn unresolvable_mtime_falls_back_to_event_ts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+    let (code, _o, e) = cairn(&root, &["scan"]); // clean scan 2
+    assert_eq!(code, 0, "{e}");
+
+    let t = 1_735_689_600.0;
+    sql(
+        &root,
+        &format!(
+            "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source) VALUES
+             (2,{t},'create','ghost.txt',NULL,NULL,'{{}}','scan'),
+             (2,{t},'delete','gone_ghost.txt',NULL,NULL,'{{}}','scan')"
+        ),
+    );
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    let s2 = &out[out.find("scan 2 ·").unwrap()..];
+    assert!(
+        s2.contains(&format!("{}  CREATE ghost.txt", md_hm_local(t))),
+        "{s2}"
+    );
+    assert!(
+        s2.contains(&format!("{}  DELETE gone_ghost.txt", md_hm_local(t))),
+        "{s2}"
+    );
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    for ev in evs {
+        assert!(ev["mtime"].is_null(), "{ev}");
+        assert_eq!(ev["ts"].as_f64().unwrap(), t, "{ev}");
+    }
+}
+
+/// Spec 015 (behavior 4): a collapsed dir-move line carries the earliest
+/// member's mtime; --no-collapse shows each member's own.
+#[test]
+fn dir_collapse_line_uses_earliest_member_mtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    let m1 = 1_735_699_200.0;
+    let m2 = m1 + 120.0;
+    let m3 = m1 + 240.0;
+    for (f, m) in [("f1", m2), ("f2", m1), ("f3", m3)] {
+        std::fs::write(root.join(format!("d/{f}")), b"x\n").unwrap();
+        set_mtime(&root, &format!("d/{f}"), m);
+    }
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+
+    std::fs::rename(root.join("d"), root.join("e")).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    let s2 = &out[out.find("scan 2 ·").unwrap()..];
+    assert!(
+        s2.contains(&format!(
+            "{}  MOVE   d → e  (dir, 3 entries)",
+            md_hm_local(m1)
+        )),
+        "{s2}"
+    );
+
+    let (code, out, e) = timeline(&root, &["--no-collapse"]);
+    assert_eq!(code, 0, "{e}");
+    let s2 = &out[out.find("scan 2 ·").unwrap()..];
+    let line = |p: &str| -> String {
+        s2.lines()
+            .find(|l| l.contains(p))
+            .unwrap_or_else(|| panic!("{p} missing: {s2}"))
+            .to_string()
+    };
+    assert!(line("f2").starts_with(&md_hm_local(m1)), "{s2}");
+    assert!(line("f1").starts_with(&md_hm_local(m2)), "{s2}");
+    assert!(line("f3").starts_with(&md_hm_local(m3)), "{s2}");
+    let pos = |p: &str| s2.find(p).unwrap();
+    assert!(
+        pos("d/f2 → e/f2") < pos("d/f1 → e/f1") && pos("d/f1 → e/f1") < pos("d/f3 → e/f3"),
+        "{s2}"
+    );
+}
