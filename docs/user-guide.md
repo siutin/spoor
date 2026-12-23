@@ -44,7 +44,6 @@ spoor timeline              # see what happened, window by window
 
 `spoor init` creates `.spoor/` in your tree root: `ledger.sqlite` (the ledger), `config.toml`, `checkpoints/`, `journal/`, `quarantine/`, and the watcher's `watch.pid`/`watch.log`/`watch-hints.jsonl`. It's never scanned as part of the tree, and it's plain files — deleting it just loses history.
 
-> **Renamed from `cairn`.** If a tree still has a `.cairn/` state dir, the first `spoor` command that resolves that root renames it to `.spoor/` in place and prints one note — nothing inside changes. If **both** `.cairn/` and `.spoor/` exist, spoor stops with a conflict error rather than guessing; move or remove one. The foreign-archive ingest cache moved from `~/.cache/cairn` to `~/.cache/spoor` — it's disposable, so the old directory can simply be deleted. Stamps and manifests written by `cairn` still verify and compare; the `cairn`/`spoor` tool label is informational on read.
 
 `.spoor/config.toml` keys: `hash_algo` (only `blake3`), `similarity_threshold` (move+edit cutoff, default 0.5), `ignore` (gitignore-style globs), `canonical_max_size` (compressed-size cap for canonical zip hashing), `[reconcile] conflict_policy`, `[watcher] excludes`.
 
@@ -146,7 +145,7 @@ The watcher records exact move pairs as they happen into `.spoor/watch-hints.jso
 spoor verify backup.spoor.tar.zst    # rehash contents against embedded manifest
 ```
 
-Per-entry `OK/HASH_MISMATCH/MISSING/EXTRA`; exit 1 on any failure. Works on the live tree too (`spoor verify <dir>`), and on stamps written before the cairn→spoor rename.
+Per-entry `OK/HASH_MISMATCH/MISSING/EXTRA`; exit 1 on any failure. Works on the live tree too (`spoor verify <dir>`), and on stamps written by older versions.
 
 ## Command reference
 

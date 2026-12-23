@@ -26,7 +26,6 @@ spoor scan        # moves attributed by content hash
 spoor timeline    # what happened, window by window
 ```
 
-> **Renamed from `cairn`.** An existing `.cairn/` state dir is renamed to `.spoor/` automatically on first use (a note is printed; both dirs present is an error). The disposable ingest cache moved from `~/.cache/cairn` to `~/.cache/spoor` — the old one can simply be deleted.
 
 **User guide: [`docs/user-guide.md`](docs/user-guide.md)** — workflows, command reference, safety model, FAQ.
 
