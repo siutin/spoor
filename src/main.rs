@@ -1,4 +1,4 @@
-//! cairn — content-addressed directory ledger.
+//! spoor — content-addressed directory ledger.
 //! main.rs is clap wiring only; logic lives in the modules.
 
 mod apply;
@@ -40,7 +40,7 @@ fn main() {
     let code = match run(&cli) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("cairn: {e}");
+            eprintln!("spoor: {e}");
             e.exit_code()
         }
     };
@@ -248,21 +248,26 @@ fn run(cli: &cli::Cli) -> Result<i32> {
 }
 
 /// `--root` given: canonicalize it. Otherwise walk up from cwd to the nearest
-/// directory containing `.cairn/`; fall back to cwd (commands that need a
-/// ledger will error clearly there).
+/// directory containing `.spoor/` (or a not-yet-migrated `.cairn/`); fall
+/// back to cwd (commands that need a ledger will error clearly there).
+/// A resolved root carrying `.cairn/` is renamed to `.spoor/` in place
+/// (spec 017); a root with both is a hard conflict.
 fn resolve_root(given: Option<&Path>) -> Result<PathBuf> {
-    if let Some(p) = given {
-        return p.canonicalize().map_err(|e| {
+    let root = if let Some(p) = given {
+        p.canonicalize().map_err(|e| {
             Error::usage(format!("--root {}: {e}", p.display()))
-        });
-    }
-    let cwd = std::env::current_dir()?;
-    for anc in cwd.ancestors() {
-        if anc.join(ledger::CAIRN_DIR).is_dir() {
-            return Ok(anc.to_path_buf());
+        })?
+    } else {
+        let cwd = std::env::current_dir()?;
+        match cwd.ancestors().find(|anc| {
+            anc.join(ledger::SPOOR_DIR).is_dir() || anc.join(ledger::LEGACY_DIR).is_dir()
+        }) {
+            Some(anc) => anc.to_path_buf(),
+            None => cwd,
         }
-    }
-    Ok(cwd)
+    };
+    ledger::migrate_state_dir(&root)?;
+    Ok(root)
 }
 
 fn num_cpus() -> usize {

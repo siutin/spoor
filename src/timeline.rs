@@ -1,4 +1,4 @@
-//! `cairn timeline` — chronological windowed history view (spec 012).
+//! `spoor timeline` — chronological windowed history view (spec 012).
 //!
 //! Events-sourced, not checkpoint-diffed: window boundaries are scans and
 //! each window lists the events that scan recorded. Scan-time attribution
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::ledger::{CAIRN_DIR, EventRow, Ledger, ScanRow};
+use crate::ledger::{SPOOR_DIR, EventRow, Ledger, ScanRow};
 use crate::manifest::ParsedManifest;
 
 /// CLI options for `cmd_timeline` (global `--json` bundled).
@@ -39,12 +39,12 @@ const EVENT_LINE_CAP: usize = 50;
 /// `crate::pairing::collapse_dir_moves` mechanics, spec 012).
 const COLLAPSE_MIN: u64 = 3;
 
-/// `cairn timeline [--path ..] [--since ..] [--until ..] [--net]
+/// `spoor timeline [--path ..] [--since ..] [--until ..] [--net]
 /// [--include-meta] [--no-collapse] [--all] [--show-empty] [--json]`
 ///
 /// Always exit 0 — a read-only view.
 pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
-    let cfg = Config::load(&root.join(CAIRN_DIR))?;
+    let cfg = Config::load(&root.join(SPOOR_DIR))?;
     let ledger = Ledger::open(root)?;
     let scans = ledger.query_scans()?;
     let lo = resolve_bound(&scans, opts.since.as_deref(), "--since")?;

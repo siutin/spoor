@@ -28,7 +28,7 @@ fn setup(tag: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let vault = tmp.path().join("vault");
     std::fs::create_dir_all(vault.join("sub")).unwrap();
     std::fs::create_dir_all(vault.join("data")).unwrap();
-    let (code, _o, e) = cairn(&vault, &["init", "."]);
+    let (code, _o, e) = spoor(&vault, &["init", "."]);
     assert_eq!(code, 0, "init failed: {e}");
     write_zip(
         &vault.join("data/a.zip"),
@@ -59,7 +59,7 @@ fn relative_sources_resolve_against_cwd_not_ledger_root() {
         "./local.zip",
         "local.zip",
     ] {
-        let (code, _o, e) = cairn(&sub, &["compare", src, src]);
+        let (code, _o, e) = spoor(&sub, &["compare", src, src]);
         assert_eq!(code, 0, "self-compare {src} failed: {e}");
     }
 }
@@ -68,12 +68,12 @@ fn relative_sources_resolve_against_cwd_not_ledger_root() {
 fn mixed_absolute_and_relative() {
     let (_tmp, vault, sub) = setup("mix");
     let abs = vault.join("data/b.zip");
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         &sub,
         &["compare", "../data/a.zip", abs.to_str().unwrap()],
     );
     assert_eq!(code, 1, "{e}\n{o}");
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         &sub,
         &[
             "compare",
@@ -97,7 +97,7 @@ fn tilde_expands_to_home() {
     write_zip(&home.join("z.zip"), "z.txt", b"zed-tilde\n");
     let cwd = tmp.path().join("cwd");
     std::fs::create_dir_all(&cwd).unwrap();
-    let (code, _o, e) = cairn_with_env(
+    let (code, _o, e) = spoor_with_env(
         &cwd,
         &["compare", "~/z.zip", "~/z.zip"],
         &[("HOME", home.to_str().unwrap())],
@@ -107,7 +107,7 @@ fn tilde_expands_to_home() {
 
 #[test]
 fn relative_outside_ledgered_tree_still_works() {
-    // No .cairn anywhere — the historical fallback path must keep working.
+    // No .spoor anywhere — the historical fallback path must keep working.
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("a")).unwrap();
     std::fs::create_dir_all(tmp.path().join("b")).unwrap();
@@ -115,7 +115,7 @@ fn relative_outside_ledgered_tree_still_works() {
     std::fs::write(tmp.path().join("b/x.txt"), b"1").unwrap();
     stamp(&tmp.path().join("a"));
     stamp(&tmp.path().join("b"));
-    let (code, _o, e) = cairn(tmp.path(), &["compare", "a", "b"]);
+    let (code, _o, e) = spoor(tmp.path(), &["compare", "a", "b"]);
     assert_eq!(code, 0, "{e}");
 }
 
@@ -137,7 +137,7 @@ fn stamp(dir: &Path) {
 #[test]
 fn genuinely_missing_source_still_errors() {
     let (_tmp, _vault, sub) = setup("missing");
-    let (code, _o, e) = cairn(&sub, &["compare", "../data/nope.zip", "."]);
+    let (code, _o, e) = spoor(&sub, &["compare", "../data/nope.zip", "."]);
     assert_eq!(code, 2, "{e}");
     assert!(e.contains("source not found"), "{e}");
 }

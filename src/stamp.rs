@@ -1,4 +1,4 @@
-//! `cairn stamp` — snapshot bundle writing (spec 003).
+//! `spoor stamp` — snapshot bundle writing (spec 003).
 //!
 //! Bundle layout: `manifest.json` always first member at archive root, then
 //! tree contents under their relative paths. Members are written sorted with
@@ -73,7 +73,7 @@ fn hardlink_canonicals(state: &TreeState) -> BTreeMap<String, String> {
     out
 }
 
-/// `cairn stamp <output> [--format ...] [--manifest-only] [--no-chunks]`
+/// `spoor stamp <output> [--format ...] [--manifest-only] [--no-chunks]`
 pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> Result<i32> {
     let ledger = crate::ledger::Ledger::open(root)?;
     let state = ledger.load_tree()?;
@@ -97,7 +97,7 @@ pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> R
         None => infer_format(output)?,
     };
     let canonical_max_size =
-        crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))?.canonical_max_size;
+        crate::config::Config::load(&root.join(crate::ledger::SPOOR_DIR))?.canonical_max_size;
     match format {
         StampFormat::TarZst => {
             stamp_tar_zst(root, &state, &manifest_text, output, quiet, canonical_max_size)?
@@ -134,7 +134,7 @@ fn infer_format(output: &Path) -> Result<StampFormat> {
 fn stale_err(path: &str) -> Error {
     Error::msg(format!(
         "tree changed since last scan: {path} no longer matches the ledger \
-         (run `cairn scan` first)"
+         (run `spoor scan` first)"
     ))
 }
 

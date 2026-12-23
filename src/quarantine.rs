@@ -1,4 +1,4 @@
-//! Quarantine layout (spec 005): `.cairn/quarantine/<batch>/<orig rel path>`
+//! Quarantine layout (spec 005): `.spoor/quarantine/<batch>/<orig rel path>`
 //! plus a per-batch `quarantine.json` index. Quarantine is the worst fate
 //! any file can suffer — nothing is ever deleted.
 
@@ -16,10 +16,15 @@ pub fn new_batch() -> String {
     crate::journal::new_id("batch")
 }
 
-/// Absolute destination inside the target's `.cairn/quarantine/` for a
-/// plan-level `.cairn/quarantine/<batch>/<rel>` dest string.
+/// Absolute destination inside the target's `.spoor/quarantine/` for a
+/// plan-level `.spoor/quarantine/<batch>/<rel>` dest string. Legacy
+/// plans/journals recorded `.cairn/quarantine/...` — rewrite on read so an
+/// old plan can't recreate the retired directory name (spec 017).
 pub fn dest_path(root: &Path, quarantine_dest: &str) -> PathBuf {
-    root.join(quarantine_dest)
+    match quarantine_dest.strip_prefix(".cairn/") {
+        Some(rest) => root.join(crate::ledger::SPOOR_DIR).join(rest),
+        None => root.join(quarantine_dest),
+    }
 }
 
 /// A recorded quarantine member.
@@ -35,7 +40,7 @@ pub fn write_index(root: &Path, batch: &str, records: &[Record]) -> Result<()> {
     if records.is_empty() {
         return Ok(());
     }
-    let dir = root.join(".cairn").join(QUAR_DIR).join(batch);
+    let dir = root.join(".spoor").join(QUAR_DIR).join(batch);
     fs::create_dir_all(&dir)?;
     let items: Vec<Value> = records
         .iter()
@@ -52,7 +57,7 @@ pub fn write_index(root: &Path, batch: &str, records: &[Record]) -> Result<()> {
         })
         .collect();
     let text = serde_json::to_string_pretty(&json!({
-        "format": "cairn-quarantine",
+        "format": "spoor-quarantine",
         "batch": batch,
         "members": items,
     }))?;

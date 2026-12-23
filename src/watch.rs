@@ -1,9 +1,9 @@
-//! `cairn watch` — the inotify recorder (spec 009).
+//! `spoor watch` — the inotify recorder (spec 009).
 //!
 //! The watcher *refines attribution, never replaces scanning*. Its only
 //! products are exact `move` events written to `events` (`source='watch'`,
 //! `scan_id` NULL until a scan consumes them) and a dirty-paths hints
-//! journal at `.cairn/watch-hints.jsonl`. It never hashes content and
+//! journal at `.spoor/watch-hints.jsonl`. It never hashes content and
 //! never writes `entries` — scan remains the sole authority on tree state.
 
 use std::collections::{BTreeMap, HashSet};
@@ -39,7 +39,7 @@ fn install_signal_handlers() {
     }
 }
 
-/// `cairn watch` dispatch (foreground | --daemon | --stop | --status).
+/// `spoor watch` dispatch (foreground | --daemon | --stop | --status).
 pub fn cmd_watch(
     root: &Path,
     daemon: bool,
@@ -80,7 +80,7 @@ struct PendingFrom {
     is_dir: bool,
 }
 
-/// Append-only `.cairn/watch-hints.jsonl` writer.
+/// Append-only `.spoor/watch-hints.jsonl` writer.
 struct HintJournal {
     file: fs::File,
     unreliable: bool,
@@ -90,11 +90,11 @@ struct HintJournal {
 }
 
 impl HintJournal {
-    fn open(cairn_dir: &Path) -> Result<HintJournal> {
+    fn open(state_dir: &Path) -> Result<HintJournal> {
         let file = fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(cairn_dir.join(HINTS_FILE))?;
+            .open(state_dir.join(HINTS_FILE))?;
         Ok(HintJournal {
             file,
             unreliable: false,
@@ -141,7 +141,9 @@ struct Watcher {
 
 impl Watcher {
     fn ignored(&self, rel: &str, is_dir: bool) -> bool {
-        rel == ".cairn"
+        rel == ".spoor"
+            || rel.starts_with(".spoor/")
+            || rel == ".cairn"
             || rel.starts_with(".cairn/")
             || self.matcher.matched(rel, is_dir).is_ignore()
     }
@@ -196,8 +198,8 @@ impl Watcher {
             "note": "inotify queue overflow: events were lost between this point and the last hint"
         }));
         eprintln!(
-            "cairn watch: inotify queue overflow — events were LOST; \
-             hints from here on are unreliable. Run `cairn scan` for correct attribution."
+            "spoor watch: inotify queue overflow — events were LOST; \
+             hints from here on are unreliable. Run `spoor scan` for correct attribution."
         );
     }
 
@@ -221,7 +223,7 @@ impl Watcher {
             to,
             &json!({"cookie": cookie, "is_dir": p.is_dir, "ts_ns": ts_ns}),
         ) {
-            eprintln!("cairn watch: could not record move {to}: {e}");
+            eprintln!("spoor watch: could not record move {to}: {e}");
         }
     }
 
@@ -303,7 +305,7 @@ impl Watcher {
                 self.hints.write(json!({
                     "kind": "root_deleted", "ts": now_f64()
                 }));
-                eprintln!("cairn watch: tree root was deleted — stopping");
+                eprintln!("spoor watch: tree root was deleted — stopping");
                 SHUTDOWN.store(true, Ordering::SeqCst);
             }
             return;
@@ -316,7 +318,7 @@ impl Watcher {
             if is_dir {
                 let abs = self.root.join(&rel);
                 if let Err(e) = self.register_subtree(&abs, &rel) {
-                    eprintln!("cairn watch: could not watch new dir {rel}: {e}");
+                    eprintln!("spoor watch: could not watch new dir {rel}: {e}");
                 }
             }
         } else if mask.contains(EventMask::DELETE) {
@@ -341,15 +343,15 @@ pub fn run(root: &Path, debounce: Duration) -> Result<i32> {
     watchd::claim_pidfile(root)?;
     let _guard = watchd::PidGuard::new(root);
 
-    let cairn_dir = root.join(".cairn");
-    let cfg = Config::load(&cairn_dir)?;
+    let state_dir = root.join(".spoor");
+    let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::open(root)?;
 
     let mut globs = cfg.ignore.clone();
     globs.extend(cfg.watcher.excludes.iter().cloned());
     let matcher = crate::ignore::build_matcher(root, &globs)?;
 
-    let mut hints = HintJournal::open(&cairn_dir)?;
+    let mut hints = HintJournal::open(&state_dir)?;
     hints.write(json!({
         "kind": "start",
         "ts": now_f64(),
@@ -409,7 +411,7 @@ pub fn run(root: &Path, debounce: Duration) -> Result<i32> {
         }
         w.expire_pending(Instant::now());
         if !warned_dirs {
-            eprintln!("cairn watch: watching {} directories", w.wd_to_path.len());
+            eprintln!("spoor watch: watching {} directories", w.wd_to_path.len());
             warned_dirs = true;
         }
     }

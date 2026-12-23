@@ -8,7 +8,10 @@ use crate::error::{Error, Result};
 use crate::hash::Tier;
 use crate::scan::{Entry, EntryType, TreeState};
 
-pub const FORMAT: &str = "cairn-manifest";
+pub const FORMAT: &str = "spoor-manifest";
+/// Format label written before the cairn→spoor rename (spec 017). Reading
+/// accepts it forever — the label is informational, the format is the same.
+pub const LEGACY_FORMAT: &str = "cairn-manifest";
 pub const VERSION: u32 = 1;
 
 #[derive(Serialize)]
@@ -145,7 +148,7 @@ fn manifest_json_inner(
         format: FORMAT,
         version: VERSION,
         tool: Tool {
-            name: "cairn",
+            name: "spoor",
             version: env!("CARGO_PKG_VERSION"),
             checkpoint,
         },
@@ -258,7 +261,7 @@ pub fn parse(text: &str) -> Result<ParsedManifest> {
             *h = crate::hash::retrofit_tag(h);
         }
     }
-    if m.format != FORMAT {
+    if m.format != FORMAT && m.format != LEGACY_FORMAT {
         return Err(Error::usage(format!(
             "unknown manifest format {:?} (expected {FORMAT:?})",
             m.format
@@ -266,7 +269,7 @@ pub fn parse(text: &str) -> Result<ParsedManifest> {
     }
     if m.version != VERSION {
         return Err(Error::usage(format!(
-            "unsupported manifest version {} (this cairn reads v{VERSION})",
+            "unsupported manifest version {} (this spoor reads v{VERSION})",
             m.version
         )));
     }
@@ -299,7 +302,7 @@ pub fn default_label(root: &std::path::Path) -> String {
         .unwrap_or_else(|| "root".to_string())
 }
 
-/// `cairn manifest [-o file] [--no-chunks] [--label <l>]`
+/// `spoor manifest [-o file] [--no-chunks] [--label <l>]`
 pub fn cmd_manifest(
     root: &std::path::Path,
     output: Option<&std::path::Path>,
@@ -368,8 +371,16 @@ mod tests {
     #[test]
     fn rejects_bad_format() {
         assert!(parse("{\"format\":\"other\",\"version\":1,\"entries\":[]}").is_err());
-        assert!(parse("{\"format\":\"cairn-manifest\",\"version\":99,\"entries\":[]}").is_err());
+        assert!(parse("{\"format\":\"spoor-manifest\",\"version\":99,\"entries\":[]}").is_err());
         // unknown keys ignored
-        assert!(parse("{\"format\":\"cairn-manifest\",\"version\":1,\"future\":true,\"entries\":[]}").is_ok());
+        assert!(parse("{\"format\":\"spoor-manifest\",\"version\":1,\"future\":true,\"entries\":[]}").is_ok());
+    }
+
+    #[test]
+    fn accepts_legacy_format_label() {
+        // Pre-rename stamps say "cairn-manifest" — reading must not care.
+        assert!(parse("{\"format\":\"cairn-manifest\",\"version\":1,\"entries\":[]}").is_ok());
+        // ... but the legacy label doesn't smuggle in a wrong version.
+        assert!(parse("{\"format\":\"cairn-manifest\",\"version\":99,\"entries\":[]}").is_err());
     }
 }

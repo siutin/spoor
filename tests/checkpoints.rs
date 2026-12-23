@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 
-/// Checkpoint filenames under `.cairn/checkpoints/`, sorted (lexical ==
+/// Checkpoint filenames under `.spoor/checkpoints/`, sorted (lexical ==
 /// chronological per the `NNNNN_<ts>` name scheme).
 fn checkpoint_names(root: &Path) -> Vec<String> {
-    let dir = root.join(".cairn/checkpoints");
+    let dir = root.join(".spoor/checkpoints");
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.filter_map(|e| {
@@ -26,7 +26,7 @@ fn checkpoint_names(root: &Path) -> Vec<String> {
 /// Write a fake checkpoint file (bare manifest JSON, zstd) with an explicit
 /// id+timestamp name — used to control resolution inputs.
 fn fake_checkpoint(root: &Path, name: &str, manifest_json: &str) -> PathBuf {
-    let path = root.join(".cairn/checkpoints").join(name);
+    let path = root.join(".spoor/checkpoints").join(name);
     let bytes = zstd::stream::encode_all(manifest_json.as_bytes(), 3).unwrap();
     std::fs::write(&path, bytes).unwrap();
     path
@@ -34,7 +34,7 @@ fn fake_checkpoint(root: &Path, name: &str, manifest_json: &str) -> PathBuf {
 
 fn manifest_one(path: &str, hash: &str) -> String {
     format!(
-        r#"{{"format":"cairn-manifest","version":1,"entries":[
+        r#"{{"format":"spoor-manifest","version":1,"entries":[
             {{"path":"{path}","type":"file","hash":"{hash}","size":1,"mode":420,"uid":0,"gid":0,"mtime":1.0}}
         ]}}"#
     )
@@ -57,11 +57,11 @@ fn scans_write_checkpoints_and_compare_matches_events() {
     assert!(names[1].starts_with("00002_"), "{names:?}");
     assert!(names[2].starts_with("00003_"), "{names:?}");
 
-    // `cairn checkpoints` lists them in order with entry counts and sizes.
-    let (code, out, e) = cairn(&f.root(), &["checkpoints"]);
+    // `spoor checkpoints` lists them in order with entry counts and sizes.
+    let (code, out, e) = spoor(&f.root(), &["checkpoints"]);
     assert_eq!(code, 0, "checkpoints failed: {e}");
     assert!(out.contains("3 checkpoint(s)"), "{out}");
-    let (code, out, e) = cairn(&f.root(), &["checkpoints", "--json"]);
+    let (code, out, e) = spoor(&f.root(), &["checkpoints", "--json"]);
     assert_eq!(code, 0, "checkpoints --json failed: {e}");
     let listed: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
     assert_eq!(listed.len(), 3);
@@ -81,7 +81,7 @@ fn scans_write_checkpoints_and_compare_matches_events() {
         .map(|e| e["path"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(creates, vec!["created2.txt"]);
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &["compare", "checkpoint:2", "checkpoint:3", "--json"],
     );
@@ -111,7 +111,7 @@ fn checkpoint_manifest_carries_extension_key() {
         .into_iter()
         .find(|n| n.starts_with("00002_"))
         .expect("scan checkpoint");
-    let bytes = std::fs::read(f.path(&format!(".cairn/checkpoints/{name}"))).unwrap();
+    let bytes = std::fs::read(f.path(&format!(".spoor/checkpoints/{name}"))).unwrap();
     let text = String::from_utf8(zstd::stream::decode_all(bytes.as_slice()).unwrap()).unwrap();
     let m: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(m["tool"]["checkpoint"]["scan_id"], 2);
@@ -136,19 +136,19 @@ fn source_addressing_latest_previous_scanid_and_iso() {
     f.scan();
 
     // latest == latest == latest~0 → identical.
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         &f.root(),
         &["compare", "checkpoint:latest", "checkpoint:latest"],
     );
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         &f.root(),
         &["compare", "checkpoint:latest", "checkpoint:latest~0"],
     );
     assert_eq!(code, 0, "{e}");
 
     // latest~1 is the previous scan: exactly one introduced file.
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &[
             "compare",
@@ -162,7 +162,7 @@ fn source_addressing_latest_previous_scanid_and_iso() {
     assert_eq!(r["summary"]["introduced"], 1);
 
     // Scan-id form: checkpoint:1 (init) → checkpoint:3 = two creates.
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &["compare", "checkpoint:1", "checkpoint:3", "--json"],
     );
@@ -182,7 +182,7 @@ fn source_addressing_latest_previous_scanid_and_iso() {
         &manifest_one("b.txt", "hB"),
     );
     // 20:00 is nearer 18:00 → resolves to scan 90? no — nearest is 18:00 (id 91).
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &[
             "compare",
@@ -198,7 +198,7 @@ fn source_addressing_latest_previous_scanid_and_iso() {
     // 14:00 is exactly between 12:00 and 18:00? No — use 15:00 (equidistant
     // would be 15:00); test the tie rule with a clean tie instead: 13:00 is
     // nearer 12:00. Tie: make them 2h each side → 14:00 with 12:00 and 16:00.
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &[
             "compare",
@@ -228,7 +228,7 @@ fn iso_prefix_tie_picks_earlier() {
         &manifest_one("b.txt", "hB"),
     );
     // 14:00 is exactly equidistant → the earlier checkpoint wins.
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &[
             "compare",
@@ -255,11 +255,11 @@ fn bad_checkpoint_refs_error_cleanly() {
         "checkpoint:latest~x", // bad generation
         "checkpoint:",         // empty
     ] {
-        let (code, _o, e) = cairn(&f.root(), &["compare", src, "."]);
+        let (code, _o, e) = spoor(&f.root(), &["compare", src, "."]);
         assert_eq!(code, 2, "{src} should be a usage error (got {code}): {e}");
     }
     // verify on a checkpoint errors cleanly (manifest without content).
-    let (code, _o, e) = cairn(&f.root(), &["verify", "checkpoint:latest"]);
+    let (code, _o, e) = spoor(&f.root(), &["verify", "checkpoint:latest"]);
     assert_eq!(code, 2, "{e}");
 }
 
@@ -276,7 +276,7 @@ fn moved_modified_detected_via_chunks() {
     std::fs::write(f.path("sub/big-moved.bin"), &content).unwrap();
     f.scan(); // checkpoint 2
 
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &["compare", "checkpoint:1", "checkpoint:2", "--json"],
     );
@@ -292,7 +292,7 @@ fn moved_modified_detected_via_chunks() {
 fn checkpoint_write_failure_is_warning_not_failure() {
     let f = Fixture::build();
     f.init_quiet();
-    let dir = f.path(".cairn/checkpoints");
+    let dir = f.path(".spoor/checkpoints");
     std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
     let (code, _o, e) = f.scan();
     // Restore write permission so tempdir cleanup can't trip on platforms
@@ -318,7 +318,7 @@ fn plan_to_checkpoint_blocks_restores() {
     // Converging the live tree toward checkpoint:latest~1 must RESTORE
     // big.bin — a checkpoint carries no content → blocked.
     let plan_file = f.path("plan.json");
-    let (code, out, e) = cairn(
+    let (code, out, e) = spoor(
         &f.root(),
         &[
             "plan",
@@ -359,18 +359,18 @@ fn gc_removes_only_old_checkpoints() {
     );
 
     // No flag → nothing removed (infinite default).
-    let (code, out, e) = cairn(&f.root(), &["gc"]);
+    let (code, out, e) = spoor(&f.root(), &["gc"]);
     assert_eq!(code, 0, "{e}");
     assert!(out.contains("nothing to do"), "{out}");
     assert_eq!(checkpoint_names(&f.root()).len(), 3);
 
     // Tombstone gc does not touch checkpoints (independent flags).
-    let (code, _o, e) = cairn(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
+    let (code, _o, e) = spoor(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
     assert_eq!(code, 0, "{e}");
     assert_eq!(checkpoint_names(&f.root()).len(), 3);
 
     // --checkpoints-older-than removes only the old file.
-    let (code, out, e) = cairn(&f.root(), &["gc", "--checkpoints-older-than", "30d"]);
+    let (code, out, e) = spoor(&f.root(), &["gc", "--checkpoints-older-than", "30d"]);
     assert_eq!(code, 0, "{e}");
     assert!(out.contains("removed 1 checkpoint"), "{out}");
     assert_eq!(checkpoint_names(&f.root()), recent);
@@ -383,7 +383,7 @@ fn rebuild_keeps_checkpoints() {
     f.scan();
     let before = checkpoint_names(&f.root());
     assert_eq!(before.len(), 2);
-    let (code, _o, e) = cairn(&f.root(), &["scan", "--rebuild"]);
+    let (code, _o, e) = spoor(&f.root(), &["scan", "--rebuild"]);
     assert_eq!(code, 0, "{e}");
     let after = checkpoint_names(&f.root());
     assert!(

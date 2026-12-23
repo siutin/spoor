@@ -177,36 +177,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cairn"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "blake3",
- "chrono",
- "clap",
- "clap_complete",
- "fastcdc",
- "filetime",
- "flate2",
- "ignore",
- "inotify",
- "libc",
- "predicates",
- "rayon",
- "rusqlite",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "thiserror",
- "toml",
- "xattr",
- "zip",
- "zstd",
-]
-
-[[package]]
 name = "cc"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1150,6 +1120,36 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spoor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "blake3",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "fastcdc",
+ "filetime",
+ "flate2",
+ "ignore",
+ "inotify",
+ "libc",
+ "predicates",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "xattr",
+ "zip",
+ "zstd",
 ]
 
 [[package]]

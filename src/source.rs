@@ -13,16 +13,16 @@ use crate::scan::{self, TreeState};
 /// A resolved source argument (detection per spec 001's order).
 #[derive(Debug)]
 pub enum SourceRef {
-    /// `ledger:<path>` — explicitly the `.cairn` ledger of `path`.
+    /// `ledger:<path>` — explicitly the `.spoor` ledger of `path`.
     Ledger(PathBuf),
     /// An existing directory (live tree).
     Dir(PathBuf),
     /// A bare manifest file — compare-only, no content access.
     Manifest(PathBuf),
     /// A scan checkpoint — a zstd-compressed bare manifest under
-    /// `.cairn/checkpoints/`; compare-only like a bare manifest (spec 010).
+    /// `.spoor/checkpoints/`; compare-only like a bare manifest (spec 010).
     Checkpoint(PathBuf),
-    /// An archive file (cairn-stamped or foreign).
+    /// An archive file (spoor-stamped or foreign).
     Archive(PathBuf, ArchiveKind),
     /// A Drive-style split export — `stem-seq-001.zip` plus contiguous
     /// `-002.zip`… siblings — treated as ONE logical zip archive whose
@@ -199,7 +199,7 @@ pub struct AdaptedSource {
 
 /// Adapt a `<source>` argument into a `TreeState`.
 ///
-/// - dir with `.cairn/ledger.sqlite` → ledger state (spec: use the ledger if
+/// - dir with `.spoor/ledger.sqlite` → ledger state (spec: use the ledger if
 ///   present); dir without → fresh in-memory scan (side-effect-free).
 /// - `ledger:path` → ledger state.
 /// - archive with embedded `manifest.json` → manifest state.
@@ -219,7 +219,7 @@ pub fn adapt(
             live_inodes: true,
             synthetic: false,
         }),
-        SourceRef::Dir(dir) if ledger_file(&dir).exists() => Ok(AdaptedSource {
+        SourceRef::Dir(dir) if has_ledger(&dir) => Ok(AdaptedSource {
             descriptor: source.to_string(),
             state: crate::ledger::Ledger::open(&dir)?.load_tree()?,
             live_inodes: true,
@@ -295,6 +295,10 @@ fn strip_transient_ids(state: &mut TreeState) {
     }
 }
 
-fn ledger_file(dir: &Path) -> PathBuf {
-    dir.join(crate::ledger::CAIRN_DIR).join("ledger.sqlite")
+/// True when `dir` holds a ledger under `.spoor/` or an unmigrated `.cairn/`
+/// (Ledger::open performs the migration).
+fn has_ledger(dir: &Path) -> bool {
+    [crate::ledger::SPOOR_DIR, crate::ledger::LEGACY_DIR]
+        .iter()
+        .any(|d| dir.join(d).join("ledger.sqlite").exists())
 }

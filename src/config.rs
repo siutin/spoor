@@ -1,4 +1,4 @@
-//! `.cairn/config.toml` handling.
+//! `.spoor/config.toml` handling.
 
 use std::path::Path;
 
@@ -16,7 +16,7 @@ pub struct Config {
     pub hash_algo: String,
     /// Similarity threshold for move+edit detection (P2; recorded here).
     pub similarity_threshold: f64,
-    /// gitignore-style globs excluded from scanning. `.cairn` is always ignored.
+    /// gitignore-style globs excluded from scanning. `.spoor` is always ignored.
     pub ignore: Vec<String>,
     /// Compressed-size cap for canonical zip hashing in bytes (spec 016):
     /// zips above it hash as raw bytes. 0 disables canonical hashing.
@@ -79,22 +79,22 @@ impl Default for ReconcileConfig {
 }
 
 
-/// The config file written by `cairn init`.
-pub const DEFAULT_CONFIG_TOML: &str = r#"# cairn configuration
+/// The config file written by `spoor init`.
+pub const DEFAULT_CONFIG_TOML: &str = r#"# spoor configuration
 # Content hash algorithm (only "blake3" supported).
 hash_algo = "blake3"
 
 # Similarity threshold for move+edit detection.
 similarity_threshold = 0.5
 
-# gitignore-style globs excluded from scanning (".cairn" is always ignored).
+# gitignore-style globs excluded from scanning (".spoor" is always ignored).
 ignore = []
 
 # Compressed-size cap (bytes) for canonical zip hashing: zips above it
 # hash as raw bytes; 0 disables canonical hashing entirely.
 canonical_max_size = 536870912
 
-# Conflict resolution default for `cairn plan`/`apply` (P3).
+# Conflict resolution default for `spoor plan`/`apply` (P3).
 [reconcile]
 conflict_policy = "keep-both"
 
@@ -104,9 +104,9 @@ excludes = []
 "#;
 
 impl Config {
-    /// Load `.cairn/config.toml`; missing file yields defaults.
-    pub fn load(cairn_dir: &Path) -> Result<Config> {
-        let path = cairn_dir.join(CONFIG_FILE);
+    /// Load `.spoor/config.toml`; missing file yields defaults.
+    pub fn load(state_dir: &Path) -> Result<Config> {
+        let path = state_dir.join(CONFIG_FILE);
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 let cfg: Config = toml::from_str(&text).map_err(|e| {

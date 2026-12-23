@@ -9,12 +9,12 @@ use crate::stamp::StampFormat;
 
 #[derive(Parser)]
 #[command(
-    name = "cairn",
+    name = "spoor",
     version,
     about = "Content-addressed directory ledger — hash is identity, path is a time-varying attribute"
 )]
 pub struct Cli {
-    /// Tree root (default: cwd, walked up to nearest `.cairn/`).
+    /// Tree root (default: cwd, walked up to nearest `.spoor/`).
     #[arg(long, global = true, value_name = "PATH")]
     pub root: Option<PathBuf>,
 
@@ -36,7 +36,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Create `.cairn/` in [path] (default cwd) and run the initial scan.
+    /// Create `.spoor/` in [path] (default cwd) and run the initial scan.
     Init {
         path: Option<PathBuf>,
         /// Re-initialize, preserving journal/ and quarantine/.
@@ -125,7 +125,7 @@ pub enum Commands {
     /// manifest.json.
     #[command(group = ArgGroup::new("content_mode").args(["include_content", "manifest_only"]))]
     Stamp {
-        /// Output bundle path (`.cairn.tar.zst`, `.zip`, or manifest file).
+        /// Output bundle path (`.spoor.tar.zst`, `.zip`, or manifest file).
         output: PathBuf,
         /// Bundle format (default: inferred from output extension).
         #[arg(long, value_enum)]
@@ -196,7 +196,7 @@ pub enum Commands {
         /// checkpoint:<ref> (checkpoints carry no content — RESTOREs block).
         #[arg(long, value_name = "SOURCE")]
         to: String,
-        /// Plan file output (default ./cairn-plan-<ts>.json).
+        /// Plan file output (default ./spoor-plan-<ts>.json).
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Conflict policy (default: config reconcile.conflict_policy).
@@ -211,7 +211,7 @@ pub enum Commands {
     /// Execute a plan file under the write-ahead journal.
     /// Default is interactive: each op is printed and confirmed.
     Apply {
-        /// Plan file produced by `cairn plan`.
+        /// Plan file produced by `spoor plan`.
         plan: PathBuf,
         /// Execute non-interactively.
         #[arg(long)]
@@ -223,7 +223,7 @@ pub enum Commands {
 
     /// Replay the inverse ops of an apply journal, newest first.
     Rollback {
-        /// Journal id (file stem in .cairn/journal/) or "latest".
+        /// Journal id (file stem in .spoor/journal/) or "latest".
         journal: String,
         /// Quarantine divergent files instead of refusing the rollback.
         #[arg(long)]
@@ -233,7 +233,7 @@ pub enum Commands {
     /// Record exact move pairs + change hints via inotify (P4).
     /// Scan remains authoritative; watch only refines attribution.
     Watch {
-        /// Run in the background (.cairn/watch.pid, log .cairn/watch.log).
+        /// Run in the background (.spoor/watch.pid, log .spoor/watch.log).
         #[arg(long)]
         daemon: bool,
         /// Stop the running watcher.

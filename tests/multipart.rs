@@ -58,7 +58,7 @@ fn build(tmp: &tempfile::TempDir, tag: &str) {
 fn split_group_unifies_members() {
     let tmp = tempfile::tempdir().unwrap();
     build(&tmp, "uni");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         tmp.path(),
         &["compare", "exp-1-001.zip", "tree", "--content-only"],
     );
@@ -72,7 +72,7 @@ fn split_group_unifies_members() {
 fn split_group_diff_reports_union() {
     let tmp = tempfile::tempdir().unwrap();
     build(&tmp, "diff");
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         tmp.path(),
         &[
             "compare",
@@ -110,7 +110,7 @@ fn overlap_is_hard_error_naming_member() {
         &tmp.path().join("exp-1-002.zip"),
         &[("b.txt", b"b\n"), ("c/deep.txt", b"d\n"), ("a.txt", b"a\n")],
     );
-    let (code, _o, e) = cairn(tmp.path(), &["compare", "exp-1-001.zip", "tree"]);
+    let (code, _o, e) = spoor(tmp.path(), &["compare", "exp-1-001.zip", "tree"]);
     assert_ne!(code, 0);
     assert!(e.contains("a.txt"), "duplicated member named: {e}");
     assert!(e.contains("both"), "both parts named: {e}");
@@ -125,7 +125,7 @@ fn gap_is_hard_error_naming_missing_part() {
         tmp.path().join("exp-1-003.zip"),
     )
     .unwrap();
-    let (code, _o, e) = cairn(tmp.path(), &["compare", "exp-1-001.zip", "tree"]);
+    let (code, _o, e) = spoor(tmp.path(), &["compare", "exp-1-001.zip", "tree"]);
     assert_eq!(code, 2, "{e}");
     assert!(e.contains("exp-1-002.zip"), "missing part named: {e}");
 }
@@ -134,7 +134,7 @@ fn gap_is_hard_error_naming_missing_part() {
 fn no_multipart_treats_file_literally() {
     let tmp = tempfile::tempdir().unwrap();
     build(&tmp, "nomp");
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         tmp.path(),
         &[
             "compare",
@@ -166,7 +166,7 @@ fn no_multipart_treats_file_literally() {
 fn lone_001_is_a_plain_zip() {
     let tmp = tempfile::tempdir().unwrap();
     write_zip(&tmp.path().join("solo-7-001.zip"), &[("s.txt", b"solo\n")]);
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         tmp.path(),
         &["compare", "solo-7-001.zip", "solo-7-001.zip"],
     );

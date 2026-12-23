@@ -236,7 +236,7 @@ pub fn render_markdown(
     content_only: bool,
 ) -> String {
     let mut s = String::new();
-    s.push_str("# cairn compare\n\n");
+    s.push_str("# spoor compare\n\n");
     s.push_str(&format!(
         "- **baseline:** `{baseline}`\n- **target:** `{target}`\n"
     ));

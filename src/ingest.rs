@@ -1,8 +1,8 @@
 //! Foreign archive ingestion (spec 003).
 //!
 //! An archive without an embedded `manifest.json` is extracted into a
-//! content cache at `$XDG_CACHE_HOME/cairn/ingest/<archive-hash>/` (default
-//! `~/.cache/cairn/ingest/<archive-hash>/`), scanned exactly like a live
+//! content cache at `$XDG_CACHE_HOME/spoor/ingest/<archive-hash>/` (default
+//! `~/.cache/spoor/ingest/<archive-hash>/`), scanned exactly like a live
 //! tree, and a synthetic manifest is written there marked
 //! `"synthetic": true` with `"source_archive"`. Subsequent adapts hit the
 //! cached manifest — no re-extraction, no re-hashing.
@@ -212,7 +212,7 @@ fn ingest_cache_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("cairn").join("ingest")
+    base.join("spoor").join("ingest")
 }
 
 struct HashWriter<'a>(&'a mut blake3::Hasher);

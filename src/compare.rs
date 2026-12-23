@@ -429,7 +429,7 @@ fn pair_similar(
 /// moves reach ≥80% of D's descendant files, they collapse into a single
 /// `MOVED D → E` dir record; stragglers stay individual. The grouping is
 /// the shared `crate::pairing::collapse_dir_moves` (also used by
-/// `cairn timeline`, spec 012).
+/// `spoor timeline`, spec 012).
 fn aggregate_dirs(baseline: &TreeState, entries: &mut Vec<CmpEntry>) {
     // Baseline dirs, outermost first (fewest components, then path order).
     let mut dirs: Vec<String> = baseline
@@ -530,7 +530,7 @@ pub struct CompareCmdOpts {
     pub json: bool,
 }
 
-/// `cairn compare <baseline> <target> [--format ...] [--similarity-threshold ...]`
+/// `spoor compare <baseline> <target> [--format ...] [--similarity-threshold ...]`
 ///
 /// Exit 0 when the trees are identical, 1 on any difference (spec 001).
 /// Side-effect-free outside the ingest cache (foreign archives only).
@@ -552,8 +552,8 @@ pub fn cmd_compare(
     }
 
     let threshold = opts.threshold.unwrap_or_else(|| {
-        // config default (when root has a .cairn) then spec default 0.5.
-        let cfg_dir = root.join(crate::ledger::CAIRN_DIR);
+        // config default (when root has a .spoor) then spec default 0.5.
+        let cfg_dir = root.join(crate::ledger::SPOOR_DIR);
         if cfg_dir.is_dir() {
             crate::config::Config::load(&cfg_dir)
                 .map(|c| c.similarity_threshold)

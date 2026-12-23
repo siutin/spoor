@@ -1,4 +1,4 @@
-# cairn compare
+# spoor compare
 
 - **baseline:** `a`
 - **target:** `b`

@@ -1,4 +1,4 @@
-//! P4 integration tests — `cairn watch` (spec 009): inotify move
+//! P4 integration tests — `spoor watch` (spec 009): inotify move
 //! attribution, hints journal, daemon lifecycle, overflow honesty.
 
 use std::path::Path;
@@ -18,7 +18,7 @@ fn wait_for(cond: impl Fn() -> bool, secs: u64, what: &str) {
 }
 
 fn hints(root: &Path) -> String {
-    std::fs::read_to_string(root.join(".cairn/watch-hints.jsonl")).unwrap_or_default()
+    std::fs::read_to_string(root.join(".spoor/watch-hints.jsonl")).unwrap_or_default()
 }
 
 fn hints_started(root: &Path) -> bool {
@@ -35,7 +35,7 @@ fn spawn_watch(root: &Path) -> RunningWatch {
 }
 
 fn spawn_watch_env(root: &Path, env: &[(&str, &str)]) -> RunningWatch {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spoor"));
     cmd.args(["--root", root.to_str().unwrap(), "watch"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -83,7 +83,7 @@ fn paired_move_recorded_in_ledger() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("a.txt"), "hello").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::rename(r.join("a.txt"), r.join("b.txt")).unwrap();
@@ -117,7 +117,7 @@ fn unpaired_move_in_is_create_hint() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("keep.txt"), "x").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("imported.txt"), "y").unwrap();
 
@@ -140,7 +140,7 @@ fn unpaired_move_in_is_create_hint() {
     assert!(h.contains("imported.txt") && h.contains("unpaired_move_to"), "{h}");
 
     // Scan attribution still catches it — as a plain create.
-    assert_eq!(cairn(r, &["scan"]).0, 0);
+    assert_eq!(spoor(r, &["scan"]).0, 0);
     let creates = events_of_kind(r, "create");
     let imp = creates.iter().find(|e| e["path"] == "imported.txt").unwrap();
     assert_eq!(imp["source"], "scan");
@@ -150,7 +150,7 @@ fn unpaired_move_in_is_create_hint() {
 fn new_subdir_is_watched_recursively() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::create_dir(r.join("fresh")).unwrap();
@@ -180,7 +180,7 @@ fn moved_dir_keeps_watches_and_paths_remap() {
     let r = tmp.path();
     std::fs::create_dir(r.join("olddir")).unwrap();
     std::fs::write(r.join("olddir/f.txt"), "f").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::rename(r.join("olddir"), r.join("newdir")).unwrap();
@@ -211,7 +211,7 @@ fn moved_dir_keeps_watches_and_paths_remap() {
     assert_eq!(inner["old_path"], "newdir/f.txt");
 
     // Scan consumes the dir move as watch-attributed.
-    assert_eq!(cairn(r, &["scan"]).0, 0);
+    assert_eq!(spoor(r, &["scan"]).0, 0);
     let dm = events_of_kind(r, "move")
         .into_iter()
         .find(|e| e["path"] == "newdir")
@@ -226,7 +226,7 @@ fn delete_and_modify_hints_recorded() {
     let r = tmp.path();
     std::fs::write(r.join("victim.txt"), "v").unwrap();
     std::fs::write(r.join("edit.txt"), "e").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::remove_file(r.join("victim.txt")).unwrap();
@@ -253,14 +253,14 @@ fn scan_consumes_witnessed_move_as_watch() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("doc.txt"), "d").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::rename(r.join("doc.txt"), r.join("renamed.txt")).unwrap();
     wait_for(|| !watch_moves(r).is_empty(), 5, "watch move");
     w.stop();
 
-    assert_eq!(cairn(r, &["scan"]).0, 0);
+    assert_eq!(spoor(r, &["scan"]).0, 0);
     let moves = events_of_kind(r, "move");
     // Exactly one move event: watch-attributed, marked consumed by scan 2.
     let mv = moves
@@ -291,11 +291,11 @@ fn offline_move_degrades_to_scan_inference() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("doc.txt"), "d").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     // No watcher: rename offline, then scan.
     std::fs::rename(r.join("doc.txt"), r.join("renamed.txt")).unwrap();
-    assert_eq!(cairn(r, &["scan"]).0, 0);
+    assert_eq!(spoor(r, &["scan"]).0, 0);
 
     let mv = events_of_kind(r, "move")
         .into_iter()
@@ -311,7 +311,7 @@ fn mixed_witnessed_and_offline_moves() {
     let r = tmp.path();
     std::fs::write(r.join("one.txt"), "1").unwrap();
     std::fs::write(r.join("two.txt"), "2").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     std::fs::rename(r.join("one.txt"), r.join("one-moved.txt")).unwrap();
@@ -320,7 +320,7 @@ fn mixed_witnessed_and_offline_moves() {
 
     // Watcher down: second move is offline.
     std::fs::rename(r.join("two.txt"), r.join("two-moved.txt")).unwrap();
-    assert_eq!(cairn(r, &["scan"]).0, 0);
+    assert_eq!(spoor(r, &["scan"]).0, 0);
 
     let moves = events_of_kind(r, "move");
     let m1 = moves.iter().find(|e| e["path"] == "one-moved.txt").unwrap();
@@ -336,25 +336,25 @@ fn daemon_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("a.txt"), "a").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
-    let (code, out, err) = cairn(r, &["watch", "--daemon"]);
+    let (code, out, err) = spoor(r, &["watch", "--daemon"]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("daemon started"), "{out}");
 
     wait_for(|| hints_started(r), 5, "daemon start hint");
-    let (code, out, _) = cairn(r, &["watch", "--status"]);
+    let (code, out, _) = spoor(r, &["watch", "--status"]);
     assert_eq!(code, 0, "status should report running: {out}");
     assert!(out.contains("running"), "{out}");
 
     std::fs::rename(r.join("a.txt"), r.join("b.txt")).unwrap();
     wait_for(|| !watch_moves(r).is_empty(), 5, "daemon move event");
 
-    let (code, out, err) = cairn(r, &["watch", "--stop"]);
+    let (code, out, err) = spoor(r, &["watch", "--stop"]);
     assert_eq!(code, 0, "{out} {err}");
-    let (code, _out, _) = cairn(r, &["watch", "--status"]);
+    let (code, _out, _) = spoor(r, &["watch", "--status"]);
     assert_eq!(code, 1, "status should report not-running");
-    assert!(!r.join(".cairn/watch.pid").exists());
+    assert!(!r.join(".spoor/watch.pid").exists());
 
     let moves = watch_moves(r);
     assert_eq!(moves.len(), 1);
@@ -365,33 +365,33 @@ fn daemon_lifecycle() {
 fn double_start_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
-    assert_eq!(cairn(r, &["watch", "--daemon"]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["watch", "--daemon"]).0, 0);
     wait_for(|| hints_started(r), 5, "daemon start");
 
-    let (code, _out, err) = cairn(r, &["watch", "--daemon"]);
+    let (code, _out, err) = spoor(r, &["watch", "--daemon"]);
     assert_ne!(code, 0, "second daemon must be refused");
     assert!(err.contains("already running"), "{err}");
 
-    assert_eq!(cairn(r, &["watch", "--stop"]).0, 0);
+    assert_eq!(spoor(r, &["watch", "--stop"]).0, 0);
 }
 
 #[test]
 fn stale_pidfile_reclaimed() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     // A real but dead pid.
     let dead = Command::new("true").spawn().unwrap().id();
-    std::fs::write(r.join(".cairn/watch.pid"), format!("{dead}\n")).unwrap();
+    std::fs::write(r.join(".spoor/watch.pid"), format!("{dead}\n")).unwrap();
     std::thread::sleep(Duration::from_millis(50));
 
-    let (code, out, err) = cairn(r, &["watch", "--daemon"]);
+    let (code, out, err) = spoor(r, &["watch", "--daemon"]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("stale") || err.contains("stale"), "{out} {err}");
     wait_for(|| hints_started(r), 5, "daemon start");
-    assert_eq!(cairn(r, &["watch", "--stop"]).0, 0);
+    assert_eq!(spoor(r, &["watch", "--stop"]).0, 0);
 }
 
 // ---------- M4: overflow + adversarial ----------
@@ -401,7 +401,7 @@ fn overflow_marks_hints_unreliable() {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path();
     std::fs::write(r.join("a.txt"), "a").unwrap();
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch_env(r, &[("CAIRN_WATCH_FAKE_OVERFLOW", "1")]);
     std::fs::write(r.join("b.txt"), "b").unwrap();
@@ -431,7 +431,7 @@ fn rename_storm_no_crash_no_fake_pairs() {
     for i in 0..20 {
         std::fs::write(r.join(format!("f{i}.txt")), format!("{i}")).unwrap();
     }
-    assert_eq!(cairn(r, &["init", "."]).0, 0);
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
 
     let w = spawn_watch(r);
     // 1500 rapid renames — stresses the cookie-pairing buffer.
@@ -475,27 +475,27 @@ fn watch_during_apply_no_deadlock() {
     std::fs::write(desired.join("stay.txt"), "s").unwrap();
     std::fs::write(desired.join("new.txt"), "o").unwrap(); // same hash → move
     std::fs::write(desired.join("extra.txt"), "x").unwrap();
-    assert_eq!(cairn(&target, &["init", "."]).0, 0);
-    let (code, _o, e) = cairn_at(&desired, &["init", "."]);
+    assert_eq!(spoor(&target, &["init", "."]).0, 0);
+    let (code, _o, e) = spoor_at(&desired, &["init", "."]);
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(&desired, &["stamp", "../desired.cairn.tar.zst"]);
+    let (code, _o, e) = spoor(&desired, &["stamp", "../desired.spoor.tar.zst"]);
     assert_eq!(code, 0, "{e}");
 
     let w = spawn_watch(&target);
     // Plan + apply while the watcher is live on the same ledger.
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         &target,
         &[
             "plan",
             ".",
             "--to",
-            "../desired.cairn.tar.zst",
+            "../desired.spoor.tar.zst",
             "-o",
             "../plan.json",
         ],
     );
     assert_eq!(code, 1, "non-empty plan expected: {out} {err}");
-    let (code, out, err) = cairn(&target, &["apply", "../plan.json", "--yes"]);
+    let (code, out, err) = spoor(&target, &["apply", "../plan.json", "--yes"]);
     assert_eq!(code, 0, "{out} {err}");
 
     // Watcher still alive and functional after the apply.
@@ -512,6 +512,6 @@ fn watch_during_apply_no_deadlock() {
     w.stop();
 
     // Ledger consistent: scan runs clean and converged state holds.
-    let (code, out, err) = cairn(&target, &["scan"]);
+    let (code, out, err) = spoor(&target, &["scan"]);
     assert_eq!(code, 0, "{out} {err}");
 }

@@ -9,13 +9,13 @@ fn log_filters() {
     let f = Fixture::build();
     f.init_quiet();
     // --path prefix filters
-    let (code, out, err) = cairn(&f.root(), &["log", "--path", "2023"]);
+    let (code, out, err) = spoor(&f.root(), &["log", "--path", "2023"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("2023/taiwan/IMG_2041.jpg"), "{out}");
     assert!(!out.contains("big.bin"), "{out}");
 
     // --since in the future → nothing
-    let (code, out, _e) = cairn(&f.root(), &["log", "--since", "9999999999"]);
+    let (code, out, _e) = spoor(&f.root(), &["log", "--since", "9999999999"]);
     assert_eq!(code, 0);
     assert!(out.contains("0 event"), "{out}");
 
@@ -32,11 +32,11 @@ fn gc_is_opt_in() {
     std::fs::remove_file(f.path("big.bin")).unwrap();
     f.scan();
     // plain gc: retention is indefinite — removes nothing
-    let (code, out, err) = cairn(&f.root(), &["gc"]);
+    let (code, out, err) = spoor(&f.root(), &["gc"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("nothing to do"), "{out}");
     // positive duration also removes nothing (tombstone is fresh)
-    let (_c, out, _e) = cairn(&f.root(), &["gc", "--tombstones-older-than", "30d"]);
+    let (_c, out, _e) = spoor(&f.root(), &["gc", "--tombstones-older-than", "30d"]);
     assert!(out.contains("removed 0"), "{out}");
 }
 
@@ -44,23 +44,23 @@ fn gc_is_opt_in() {
 fn completion_all_shells() {
     let tmp = tempfile::tempdir().unwrap();
     for sh in ["bash", "zsh", "fish", "powershell", "elvish"] {
-        let (code, out, err) = cairn(tmp.path(), &["completion", sh]);
+        let (code, out, err) = spoor(tmp.path(), &["completion", sh]);
         assert_eq!(code, 0, "{sh}: {err}");
-        assert!(out.contains("cairn"), "{sh} completion empty");
+        assert!(out.contains("spoor"), "{sh} completion empty");
     }
 }
 
 #[test]
 fn json_output_modes() {
     let f = Fixture::build();
-    let (code, _out, err) = cairn(&f.root(), &["--json", "init", "."]);
+    let (code, _out, err) = spoor(&f.root(), &["--json", "init", "."]);
     assert_eq!(code, 0, "{err}");
     std::fs::write(f.path("n.json"), "{}").unwrap();
-    let (code, out, err) = cairn(&f.root(), &["--json", "scan"]);
+    let (code, out, err) = spoor(&f.root(), &["--json", "scan"]);
     assert_eq!(code, 0, "{err}");
     let j: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert!(j["summary"]["created"].as_u64().unwrap() >= 1);
-    let (code, out, err) = cairn(&f.root(), &["--json", "status"]);
+    let (code, out, err) = spoor(&f.root(), &["--json", "status"]);
     assert_eq!(code, 0, "{err}");
     serde_json::from_str::<serde_json::Value>(&out).unwrap();
 }
@@ -70,25 +70,25 @@ fn exit_codes_conformance() {
     let f = Fixture::build();
     // usage error: verify bogus source → 2
     f.init_quiet();
-    let (code, _o, _e) = cairn(&f.root(), &["verify", "/nonexistent-xyz"]);
+    let (code, _o, _e) = spoor(&f.root(), &["verify", "/nonexistent-xyz"]);
     assert_eq!(code, 2);
     // init refuses double-init → 2
-    let (code, _o, err) = cairn(&f.root(), &["init", "."]);
+    let (code, _o, err) = spoor(&f.root(), &["init", "."]);
     assert_eq!(code, 2, "{err}");
     // init --force works and preserves journal/quarantine
-    std::fs::write(f.path(".cairn/journal/test.jsonl"), "{}\n").unwrap();
-    std::fs::write(f.path(".cairn/quarantine/keep.txt"), "q").unwrap();
-    let (code, _o, err) = cairn(&f.root(), &["init", ".", "--force"]);
+    std::fs::write(f.path(".spoor/journal/test.jsonl"), "{}\n").unwrap();
+    std::fs::write(f.path(".spoor/quarantine/keep.txt"), "q").unwrap();
+    let (code, _o, err) = spoor(&f.root(), &["init", ".", "--force"]);
     assert_eq!(code, 0, "{err}");
-    assert!(f.path(".cairn/journal/test.jsonl").exists());
-    assert!(f.path(".cairn/quarantine/keep.txt").exists());
+    assert!(f.path(".spoor/journal/test.jsonl").exists());
+    assert!(f.path(".spoor/quarantine/keep.txt").exists());
 }
 
 #[test]
 fn init_refuses_existing() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, _o, err) = cairn(&f.root(), &["init", "."]);
+    let (code, _o, err) = spoor(&f.root(), &["init", "."]);
     assert_eq!(code, 2);
     assert!(err.contains("--force"), "{err}");
 }
@@ -99,7 +99,7 @@ fn root_walk_up() {
     f.init_quiet();
     // run status from a subdirectory → finds root by walking up
     let sub = f.path("2023/taiwan");
-    let (code, out, err) = cairn(&sub, &["status"]);
+    let (code, out, err) = spoor(&sub, &["status"]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("clean"), "{out}");
 }
@@ -108,7 +108,7 @@ fn root_walk_up() {
 fn all_spec_commands_exist() {
     // P4 is the final phase: every spec 001 subcommand must be present.
     let tmp = tempfile::tempdir().unwrap();
-    let (_c, out, _e) = cairn(tmp.path(), &["--help"]);
+    let (_c, out, _e) = spoor(tmp.path(), &["--help"]);
     for cmd in [
         "init", "scan", "status", "log", "gc", "stamp", "manifest", "verify",
         "compare", "plan", "apply", "rollback", "watch", "completion",
