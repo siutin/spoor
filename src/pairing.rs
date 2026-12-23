@@ -8,7 +8,7 @@
 //! never guessed (locked decision #2).
 //!
 //! Also hosts the shared dir-move aggregation (specs 004/012): compare's
-//! stage 6 and `cairn timeline` both collapse coherent file moves into
+//! stage 6 and `spoor timeline` both collapse coherent file moves into
 //! directory moves through `collapse_dir_moves`.
 
 use std::collections::{BTreeMap, HashMap};
@@ -76,7 +76,7 @@ pub(crate) fn corroborated_similarity(b: &Entry, t: &Entry, threshold: f64) -> O
 /// Raw chunk-overlap score when both sides are scorable: content-bearing
 /// entries with sizes and non-empty chunk maps. `None` when unscorable.
 /// Applies no size or threshold gate — callers wanting the moved_modified
-/// verdict use `corroborated_similarity`; `cairn timeline` uses this to
+/// verdict use `corroborated_similarity`; `spoor timeline` uses this to
 /// report the recomputed score of a recorded move (spec 014).
 pub(crate) fn overlap_score(b: &Entry, t: &Entry) -> Option<f64> {
     // Cross-tag content is never equal and never similar (spec 016):
@@ -223,7 +223,7 @@ pub struct DirMoveGroup {
 }
 
 /// Collapse coherent file moves into directory moves — the shared
-/// aggregation rule behind compare's stage 6 (spec 004) and `cairn
+/// aggregation rule behind compare's stage 6 (spec 004) and `spoor
 /// timeline` (spec 012).
 ///
 /// `dirs` are candidate source dirs, evaluated in the order given

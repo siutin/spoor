@@ -6,7 +6,7 @@ use common::*;
 
 fn stamp(f: &Fixture, name: &str) -> std::path::PathBuf {
     let out = f.path(name);
-    let (code, _o, err) = cairn(&f.root(), &["stamp", out.to_str().unwrap()]);
+    let (code, _o, err) = spoor(&f.root(), &["stamp", out.to_str().unwrap()]);
     assert_eq!(code, 0, "stamp failed: {err}");
     out
 }
@@ -18,12 +18,12 @@ fn roundtrip_scan_stamp_verify() {
     let f = Fixture::build();
     f.init_quiet();
     let snap = stamp(&f, "snap.tar.zst");
-    let (code, out, err) = cairn(&f.root(), &["verify", snap.to_str().unwrap()]);
+    let (code, out, err) = spoor(&f.root(), &["verify", snap.to_str().unwrap()]);
     assert_eq!(code, 0, "verify failed: {out} {err}");
     assert!(out.contains("0 mismatched"), "{out}");
 
     let snap = stamp(&f, "snap.zip");
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         &f.root(),
         &["verify", snap.to_str().unwrap()],
     );
@@ -34,23 +34,23 @@ fn roundtrip_scan_stamp_verify() {
 fn verify_live_tree() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, out, err) = cairn(&f.root(), &["verify", "."]);
+    let (code, out, err) = spoor(&f.root(), &["verify", "."]);
     assert_eq!(code, 0, "{out} {err}");
     assert!(out.contains("ok"), "{out}");
     // tamper → verify fails with exit 1
     std::fs::write(f.path("big.bin"), b"tampered").unwrap();
-    let (code, out, _e) = cairn(&f.root(), &["verify", "."]);
+    let (code, out, _e) = spoor(&f.root(), &["verify", "."]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("HASH_MISMATCH") && out.contains("big.bin"), "{out}");
     // extra file → EXTRA
     std::fs::write(f.path("extra.txt"), "x").unwrap();
-    let (code, out, _e) = cairn(&f.root(), &["verify", "."]);
+    let (code, out, _e) = spoor(&f.root(), &["verify", "."]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("EXTRA") && out.contains("extra.txt"), "{out}");
     // delete → MISSING
     std::fs::remove_file(f.path("extra.txt")).unwrap();
     std::fs::remove_file(f.path("2023/taiwan/IMG_2041.jpg")).unwrap();
-    let (code, out, _e) = cairn(&f.root(), &["verify", "."]);
+    let (code, out, _e) = spoor(&f.root(), &["verify", "."]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("MISSING") && out.contains("IMG_2041"), "{out}");
 }
@@ -81,18 +81,18 @@ fn verify_archive_detects_member_tamper() {
         .output()
         .unwrap();
     assert!(st.status.success(), "{:?}", st);
-    let (code, out, err) = cairn(&f.root(), &["verify", repacked.to_str().unwrap()]);
+    let (code, out, err) = spoor(&f.root(), &["verify", repacked.to_str().unwrap()]);
     assert_eq!(code, 1, "{out} {err}");
     assert!(out.contains("HASH_MISMATCH") && out.contains("big.bin"), "{out}");
 
     // a manifest-only source has no content to verify
     let mpath = f.path("only.manifest.json");
-    let (code, _o, err) = cairn(
+    let (code, _o, err) = spoor(
         &f.root(),
         &["stamp", mpath.to_str().unwrap(), "--manifest-only"],
     );
     assert_eq!(code, 0, "{err}");
-    let (code, _o, err) = cairn(&f.root(), &["verify", mpath.to_str().unwrap()]);
+    let (code, _o, err) = spoor(&f.root(), &["verify", mpath.to_str().unwrap()]);
     assert_eq!(code, 2, "manifest-only source → usage error: {err}");
     assert!(err.contains("manifest"), "{err}");
 }
@@ -123,7 +123,7 @@ fn verify_missing_and_extra_in_archive() {
         .output()
         .unwrap();
     assert!(st.status.success(), "{:?}", st);
-    let (code, out, err) = cairn(&f.root(), &["verify", repacked.to_str().unwrap()]);
+    let (code, out, err) = spoor(&f.root(), &["verify", repacked.to_str().unwrap()]);
     assert_eq!(code, 1, "{out} {err}");
     assert!(out.contains("MISSING") && out.contains("big.bin"), "{out}");
     assert!(out.contains("EXTRA") && out.contains("surprise.txt"), "{out}");

@@ -1,4 +1,4 @@
-//! `cairn apply` — execute a plan under the write-ahead journal.
+//! `spoor apply` — execute a plan under the write-ahead journal.
 //!
 //! Safety contract (spec 005 hard rules):
 //! - `intent` is journaled and fsynced BEFORE every mutation.
@@ -554,10 +554,11 @@ pub fn cmd_apply(plan_path: &Path, opts: &ApplyOpts) -> Result<i32> {
         )));
     }
     let acc = Accessor::from_plan(&plan)?;
-    let canonical_max_size = crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))
+    crate::ledger::migrate_state_dir(&root)?;
+    let canonical_max_size = crate::config::Config::load(&root.join(crate::ledger::SPOOR_DIR))
         .unwrap_or_default()
         .canonical_max_size;
-    let journal_dir = root.join(crate::ledger::CAIRN_DIR).join(crate::journal::JOURNAL_DIR);
+    let journal_dir = root.join(crate::ledger::SPOOR_DIR).join(crate::journal::JOURNAL_DIR);
     let phash = crate::plan::plan_hash(&plan.ops)?;
 
     // Resume detection: an unfinished journal for this plan → reuse it and
@@ -710,10 +711,10 @@ pub fn cmd_apply(plan_path: &Path, opts: &ApplyOpts) -> Result<i32> {
             journal.id
         );
         if !records.is_empty() {
-            println!("quarantined: {} paths under .cairn/quarantine/", records.len());
+            println!("quarantined: {} paths under .spoor/quarantine/", records.len());
         }
-        if root.join(crate::ledger::CAIRN_DIR).join("ledger.sqlite").exists() {
-            eprintln!("note: run `cairn scan` to record these changes in the ledger");
+        if root.join(crate::ledger::SPOOR_DIR).join("ledger.sqlite").exists() {
+            eprintln!("note: run `spoor scan` to record these changes in the ledger");
         }
     }
     Ok(if aborted || failed_n > 0 { 1 } else { 0 })

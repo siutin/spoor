@@ -1,4 +1,4 @@
-//! `cairn watch` daemon lifecycle: pidfile discipline, `--daemon` spawn,
+//! `spoor watch` daemon lifecycle: pidfile discipline, `--daemon` spawn,
 //! `--stop`, `--status` (spec 009).
 
 use std::fs;
@@ -13,14 +13,14 @@ pub const PID_FILE: &str = "watch.pid";
 pub const LOG_FILE: &str = "watch.log";
 
 fn pid_path(root: &Path) -> PathBuf {
-    root.join(".cairn").join(PID_FILE)
+    root.join(".spoor").join(PID_FILE)
 }
 
 fn log_path(root: &Path) -> PathBuf {
-    root.join(".cairn").join(LOG_FILE)
+    root.join(".spoor").join(LOG_FILE)
 }
 
-/// True when `pid` is alive and looks like a `cairn watch` process.
+/// True when `pid` is alive and looks like a `spoor watch` process.
 fn watcher_alive(pid: u32) -> bool {
     let rc = unsafe { libc::kill(pid as i32, 0) };
     if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
@@ -29,7 +29,7 @@ fn watcher_alive(pid: u32) -> bool {
     match fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(c) => {
             let s = String::from_utf8_lossy(&c);
-            s.contains("watch") && s.contains("cairn")
+            s.contains("watch") && (s.contains("spoor") || s.contains("cairn"))
         }
         Err(_) => rc == 0, // can't inspect — fall back to liveness
     }
@@ -42,7 +42,7 @@ fn read_pid(root: &Path) -> Option<u32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-/// Claim `.cairn/watch.pid` for this process. Refuses when a live watcher
+/// Claim `.spoor/watch.pid` for this process. Refuses when a live watcher
 /// holds it; reclaims a stale pidfile with a warning (spec 009).
 pub fn claim_pidfile(root: &Path) -> Result<()> {
     let path = pid_path(root);
@@ -56,11 +56,11 @@ pub fn claim_pidfile(root: &Path) -> Result<()> {
                 if let Some(pid) = read_pid(root) {
                     if watcher_alive(pid) {
                         return Err(Error::usage(format!(
-                            "cairn watch is already running (pid {pid})"
+                            "spoor watch is already running (pid {pid})"
                         )));
                     }
                     eprintln!(
-                        "cairn watch: reclaiming stale pidfile (pid {pid} is dead)"
+                        "spoor watch: reclaiming stale pidfile (pid {pid} is dead)"
                     );
                 }
                 fs::remove_file(&path)?;
@@ -68,7 +68,7 @@ pub fn claim_pidfile(root: &Path) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    Err(Error::usage("could not claim .cairn/watch.pid"))
+    Err(Error::usage("could not claim .spoor/watch.pid"))
 }
 
 /// Removes the pidfile on clean watcher exit.
@@ -86,16 +86,16 @@ impl Drop for PidGuard {
     }
 }
 
-/// `cairn watch --daemon`: detach a child running the foreground loop,
-/// stdio redirected to `.cairn/watch.log`.
+/// `spoor watch --daemon`: detach a child running the foreground loop,
+/// stdio redirected to `.spoor/watch.log`.
 pub fn daemonize(root: &Path, debounce_ms: u64) -> Result<i32> {
     if let Some(pid) = read_pid(root) {
         if watcher_alive(pid) {
             return Err(Error::usage(format!(
-                "cairn watch is already running (pid {pid})"
+                "spoor watch is already running (pid {pid})"
             )));
         }
-        eprintln!("cairn watch: removing stale pidfile (pid {pid} is dead)");
+        eprintln!("spoor watch: removing stale pidfile (pid {pid} is dead)");
         let _ = fs::remove_file(pid_path(root));
     }
     let log = fs::OpenOptions::new()
@@ -127,7 +127,7 @@ pub fn daemonize(root: &Path, debounce_ms: u64) -> Result<i32> {
     Ok(0)
 }
 
-/// `cairn watch --stop`: SIGTERM the daemon; the watcher flushes pending
+/// `spoor watch --stop`: SIGTERM the daemon; the watcher flushes pending
 /// pairings and removes its pidfile on exit.
 pub fn stop(root: &Path, quiet: bool) -> Result<i32> {
     let Some(pid) = read_pid(root) else {
@@ -158,7 +158,7 @@ pub fn stop(root: &Path, quiet: bool) -> Result<i32> {
     ))))
 }
 
-/// `cairn watch --status`.
+/// `spoor watch --status`.
 pub fn status(root: &Path, json: bool) -> Result<i32> {
     let pid = read_pid(root);
     let running = pid.is_some_and(watcher_alive);

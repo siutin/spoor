@@ -9,7 +9,9 @@ use crate::error::{Error, Result};
 use crate::reconcile_scan::{Change, ChangeKind};
 use crate::scan::{Entry, EntryType, TreeState};
 
-pub const CAIRN_DIR: &str = ".cairn";
+pub const SPOOR_DIR: &str = ".spoor";
+/// Pre-rename state directory; migrated to `.spoor` on first use (spec 017).
+pub const LEGACY_DIR: &str = ".cairn";
 pub const LEDGER_FILE: &str = "ledger.sqlite";
 const SCHEMA_VERSION: i64 = 1;
 
@@ -114,7 +116,33 @@ pub(crate) fn now_f64() -> f64 {
 }
 
 fn ledger_path(root: &Path) -> PathBuf {
-    root.join(CAIRN_DIR).join(LEDGER_FILE)
+    root.join(SPOOR_DIR).join(LEDGER_FILE)
+}
+
+/// Rename a legacy `.cairn/` state dir to `.spoor/` in place (spec 017):
+/// atomic (same filesystem — it's always a child of root), one stderr note.
+/// Both dirs present is a hard conflict — never silently pick one.
+pub fn migrate_state_dir(root: &Path) -> Result<()> {
+    let legacy = root.join(LEGACY_DIR);
+    if !legacy.exists() {
+        return Ok(());
+    }
+    let new = root.join(SPOOR_DIR);
+    if new.exists() {
+        return Err(Error::usage(format!(
+            "state directory conflict: both {} and {} exist — \
+             move or remove one before continuing",
+            legacy.display(),
+            new.display()
+        )));
+    }
+    std::fs::rename(&legacy, &new)?;
+    eprintln!(
+        "note: migrated state directory {} -> {}",
+        legacy.display(),
+        new.display()
+    );
+    Ok(())
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -128,8 +156,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Error::Ledger(format!(
-            "ledger schema version {version} is newer than this cairn supports \
-             ({SCHEMA_VERSION}); upgrade cairn"
+            "ledger schema version {version} is newer than this spoor supports \
+             ({SCHEMA_VERSION}); upgrade spoor"
         )));
     }
     if version == 0 {
@@ -165,8 +193,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         .optional()?;
     if sv.as_deref() != Some("1") {
         return Err(Error::Ledger(
-            "ledger is corrupt or not a cairn ledger (meta.schema_version missing); \
-             recover with `cairn scan --rebuild` (loses event history)"
+            "ledger is corrupt or not a spoor ledger (meta.schema_version missing); \
+             recover with `spoor scan --rebuild` (loses event history)"
                 .to_string(),
         ));
     }
@@ -175,12 +203,13 @@ fn migrate(conn: &Connection) -> Result<()> {
 
 impl Ledger {
     /// Open an existing ledger. Missing file is a usage error; a file that
-    /// exists but is not a cairn ledger is a hard (exit 3) corruption error.
+    /// exists but is not a spoor ledger is a hard (exit 3) corruption error.
     pub fn open(root: &Path) -> Result<Ledger> {
+        migrate_state_dir(root)?;
         let path = ledger_path(root);
         if !path.exists() {
             return Err(Error::usage(format!(
-                "not a cairn root: {} has no .cairn/ledger.sqlite (run `cairn init`)",
+                "not a spoor root: {} has no .spoor/ledger.sqlite (run `spoor init`)",
                 root.display()
             )));
         }
@@ -193,7 +222,7 @@ impl Ledger {
         })
     }
 
-    /// Create a fresh ledger inside an existing `.cairn/` directory.
+    /// Create a fresh ledger inside an existing `.spoor/` directory.
     /// Refuses to silently recreate over an existing healthy ledger.
     pub fn create(root: &Path) -> Result<Ledger> {
         let path = ledger_path(root);
@@ -315,7 +344,7 @@ impl Ledger {
         for c in &changes {
             if c.kind == ChangeKind::Move {
                 let from = c.old_path.as_ref().unwrap();
-                let tmp = format!("\x00cairn-move-{from}");
+                let tmp = format!("\x00spoor-move-{from}");
                 tx.execute(
                     "DELETE FROM entries WHERE path=?1 AND present=0",
                     params![&c.path],
@@ -579,7 +608,7 @@ fn update_entry_row(
 
 // ---------- `log` and `gc` command bodies ----------
 
-/// `cairn log [--since <ts>] [--path <prefix>] [--json]`
+/// `spoor log [--since <ts>] [--path <prefix>] [--json]`
 pub fn cmd_log(
     root: &Path,
     since: Option<&str>,
@@ -644,7 +673,7 @@ fn parse_since(s: &str) -> Result<f64> {
     )))
 }
 
-/// `cairn gc [--tombstones-older-than <dur>] [--checkpoints-older-than <dur>]`
+/// `spoor gc [--tombstones-older-than <dur>] [--checkpoints-older-than <dur>]`
 ///
 /// Each flag is an independent opt-in (spec 010); neither ⇒ nothing to do.
 pub fn cmd_gc(

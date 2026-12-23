@@ -1,5 +1,5 @@
-//! Tree walking with ignore filtering (spec 006: `.cairn` always ignored,
-//! plus user globs from `.cairn/config.toml`).
+//! Tree walking with ignore filtering (spec 006: `.spoor` always ignored,
+//! plus user globs from `.spoor/config.toml`).
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ pub fn build_matcher(root: &Path, globs: &[String]) -> Result<ignore::gitignore:
 }
 
 /// Build a sequential walker over `root` honouring `globs`
-/// (gitignore-style) and always pruning `.cairn` directories.
+/// (gitignore-style) and always pruning `.spoor` directories.
 ///
 /// Hidden files are included; `.gitignore` files are NOT honoured —
 /// the ledger records everything except explicit config globs.
@@ -38,7 +38,7 @@ pub fn build_walker(root: &Path, globs: &[String]) -> Result<ignore::Walk> {
         .require_git(false)
         .follow_links(false);
     wb.filter_entry(move |e| {
-        if e.file_name() == ".cairn" {
+        if e.file_name() == ".spoor" || e.file_name() == ".cairn" {
             return false;
         }
         let Ok(rel) = e.path().strip_prefix(&root_buf) else {

@@ -46,7 +46,7 @@ fn stamp_mtimes(dir: &Path) {
 fn cmp(cwd: &Path, a: &str, b: &str, extra: &[&str]) -> (i32, String, String) {
     let mut args = vec!["compare", a, b];
     args.extend_from_slice(extra);
-    cairn(cwd, &args)
+    spoor(cwd, &args)
 }
 
 fn cmp_json(cwd: &Path, a: &str, b: &str) -> (i32, serde_json::Value) {

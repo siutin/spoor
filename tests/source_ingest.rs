@@ -42,7 +42,7 @@ fn even_mtimes(root: &std::path::Path) {
 
 /// Compare JSON report for two sources (asserts exit 0 — identical).
 fn compare_ok(root: &std::path::Path, a: &str, b: &str) -> serde_json::Value {
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         root,
         &["compare", a, b, "--format", "json"],
     );
@@ -55,15 +55,15 @@ fn dir_archive_manifest_roundtrip_same_state() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("tree");
     build_plain(&dir);
-    let (code, _o, err) = cairn(&dir, &["init", "."]);
+    let (code, _o, err) = spoor(&dir, &["init", "."]);
     assert_eq!(code, 0, "{err}");
 
     // stamp a tar.zst and a manifest-only file
-    let arch = tmp.path().join("snap.cairn.tar.zst");
+    let arch = tmp.path().join("snap.spoor.tar.zst");
     let mani = tmp.path().join("snap.manifest.json");
-    let (code, _o, err) = cairn(&dir, &["stamp", arch.to_str().unwrap()]);
+    let (code, _o, err) = spoor(&dir, &["stamp", arch.to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
-    let (code, _o, err) = cairn(
+    let (code, _o, err) = spoor(
         &dir,
         &["manifest", "-o", mani.to_str().unwrap()],
     );
@@ -139,7 +139,7 @@ fn foreign_zip_ingests_as_synthetic() {
     let run = |extra: &[&str]| {
         let mut args = vec!["compare", zpath.to_str().unwrap(), dir.to_str().unwrap()];
         args.extend_from_slice(extra);
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_spoor"))
             .args(&args)
             .env("XDG_CACHE_HOME", &cache)
             .output()
@@ -154,7 +154,7 @@ fn foreign_zip_ingests_as_synthetic() {
     assert_eq!(code, 0, "{err}\n{out}");
     assert!(err.contains("synthetic"), "{err}");
     // Cached manifest exists, marked synthetic with the archive name.
-    let key_dir = std::fs::read_dir(cache.join("cairn/ingest"))
+    let key_dir = std::fs::read_dir(cache.join("spoor/ingest"))
         .unwrap()
         .next()
         .unwrap()
@@ -198,7 +198,7 @@ fn foreign_targz_ingests() {
         .unwrap();
     assert!(st.status.success());
     let (code, _o, err) = {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_spoor"))
             .args([
                 "compare",
                 tpath.to_str().unwrap(),
@@ -231,7 +231,7 @@ fn verify_on_foreign_archive_reports_synthetic() {
         .output()
         .unwrap();
     assert!(st.status.success());
-    let (code, out, _e) = cairn(tmp.path(), &["verify", tpath.to_str().unwrap()]);
+    let (code, out, _e) = spoor(tmp.path(), &["verify", tpath.to_str().unwrap()]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("synthetic"), "{out}");
 }
@@ -268,7 +268,7 @@ fn corrupt_zip_member_names_member_crc_and_hint() {
     make_corrupt_zip(&zpath, "dir/victim.txt", payload);
     let other = tmp.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
-    let (code, _o, e) = cairn(tmp.path(), &["compare", "bad.zip", "other"]);
+    let (code, _o, e) = spoor(tmp.path(), &["compare", "bad.zip", "other"]);
     assert_eq!(code, 3, "expected fail-hard I/O error: {e}");
     assert!(e.contains("dir/victim.txt"), "member path: {e}");
     assert!(e.contains("crc32"), "expected CRC: {e}");

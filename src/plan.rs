@@ -1,4 +1,4 @@
-//! `cairn plan` — translate a compare report into an ordered, inspectable
+//! `spoor plan` — translate a compare report into an ordered, inspectable
 //! operation list (spec 005). Read-only: writes only the plan file.
 //!
 //! Execution order is fixed by spec: QUARANTINE → MKDIR → MOVE → COPY →
@@ -17,7 +17,10 @@ use crate::compare::{Bucket, CmpEntry};
 use crate::error::{Error, Result};
 use crate::scan::{Entry, EntryType, TreeState};
 
-pub const FORMAT: &str = "cairn-plan";
+pub const FORMAT: &str = "spoor-plan";
+/// Format label written before the cairn→spoor rename (spec 017); accepted
+/// on read so pre-rename plan files still apply.
+pub const LEGACY_FORMAT: &str = "cairn-plan";
 pub const VERSION: u32 = 1;
 
 /// Metadata a path should carry after apply (spec 005's SET_META payload is
@@ -81,7 +84,7 @@ pub enum Op {
         #[serde(default)]
         blocked: bool,
     },
-    /// Move an unwanted path aside into .cairn/quarantine/.
+    /// Move an unwanted path aside into .spoor/quarantine/.
     #[serde(rename = "QUARANTINE")]
     Quarantine {
         path: String,
@@ -239,7 +242,7 @@ pub enum ContentSource {
     /// Desired is a live tree (dir / ledger source) or an extracted ingest
     /// cache: files are readable at `<desired.path|ingest_content>/<rel>`.
     Tree,
-    /// Desired is a cairn-stamped archive: file members are extractable.
+    /// Desired is a spoor-stamped archive: file members are extractable.
     Archive,
     /// Manifest-only desired: no content.
     Unavailable,
@@ -409,7 +412,7 @@ impl<'a> Builder<'a> {
     }
 
     fn quarantine_dest(&self, rel: &str) -> String {
-        format!(".cairn/quarantine/{}/{}", self.batch, rel)
+        format!(".spoor/quarantine/{}/{}", self.batch, rel)
     }
 
     /// The quarantine + marker ops a `theirs`/`quarantine` conflict emits for
@@ -1337,7 +1340,7 @@ pub fn plan_hash(ops: &[PlanOp]) -> Result<String> {
 pub fn parse_plan(text: &str) -> Result<PlanFile> {
     let p: PlanFile = serde_json::from_str(text)
         .map_err(|e| Error::usage(format!("invalid plan file: {e}")))?;
-    if p.format != FORMAT {
+    if p.format != FORMAT && p.format != LEGACY_FORMAT {
         return Err(Error::usage(format!(
             "unknown plan format {:?} (expected {FORMAT:?})",
             p.format
@@ -1345,7 +1348,7 @@ pub fn parse_plan(text: &str) -> Result<PlanFile> {
     }
     if p.version != VERSION {
         return Err(Error::usage(format!(
-            "unsupported plan version {} (this cairn reads v{VERSION})",
+            "unsupported plan version {} (this spoor reads v{VERSION})",
             p.version
         )));
     }
@@ -1367,7 +1370,7 @@ pub struct PlanCmdOpts {
     pub json: bool,
 }
 
-/// `cairn plan <target-dir> --to <desired-source> [-o plan.json]`
+/// `spoor plan <target-dir> --to <desired-source> [-o plan.json]`
 /// Read-only w.r.t. the target tree; writes the plan file and prints a
 /// summary. Exit 1 when the plan is non-empty (spec 001 exit table).
 pub fn cmd_plan(
@@ -1403,7 +1406,7 @@ pub fn cmd_plan(
         );
     }
 
-    let cfg = crate::config::Config::load(&target.join(crate::ledger::CAIRN_DIR))?;
+    let cfg = crate::config::Config::load(&target.join(crate::ledger::SPOOR_DIR))?;
     let policy = match &opts.conflict_policy {
         Some(p) => ConflictPolicy::parse(p)?,
         None => ConflictPolicy::parse(&cfg.reconcile.conflict_policy)?,
@@ -1444,7 +1447,7 @@ pub fn cmd_plan(
         Some(p) => p.to_path_buf(),
         None => {
             let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-            std::env::current_dir()?.join(format!("cairn-plan-{ts}.json"))
+            std::env::current_dir()?.join(format!("spoor-plan-{ts}.json"))
         }
     };
     write_plan(&plan, &out_path)?;

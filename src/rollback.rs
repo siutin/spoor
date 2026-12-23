@@ -1,4 +1,4 @@
-//! `cairn rollback <journal-id|latest> [--force]` — replay inverse ops in
+//! `spoor rollback <journal-id|latest> [--force]` — replay inverse ops in
 //! reverse seq order (spec 005).
 //!
 //! Before each inverse, the affected path must be unmodified since apply
@@ -16,6 +16,19 @@ use crate::journal::Journal;
 
 fn lstat(p: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(p).ok()
+}
+
+/// Legacy journals (pre-rename) recorded `.cairn/...` paths; the state dir
+/// has since been renamed `.spoor` (spec 017) — rewrite in place so the
+/// inverse still resolves to the migrated location.
+fn unlegacy_paths(inv: &mut Value) {
+    for k in ["from", "to", "path"] {
+        if let Some(s) = inv[k].as_str()
+            && let Some(rest) = s.strip_prefix(".cairn/")
+        {
+            inv[k] = json!(format!(".spoor/{rest}"));
+        }
+    }
 }
 
 /// One journaled `done` op with its recorded inverse.
@@ -206,10 +219,10 @@ fn exec_inverse(root: &Path, inv: &Value) -> Result<String> {
 }
 
 pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool) -> Result<i32> {
-    let journal_dir = root.join(crate::ledger::CAIRN_DIR).join(crate::journal::JOURNAL_DIR);
+    let journal_dir = root.join(crate::ledger::SPOOR_DIR).join(crate::journal::JOURNAL_DIR);
     let path = if journal_arg == "latest" {
         crate::journal::find_latest(&journal_dir)?.ok_or_else(|| {
-            Error::usage("no apply journal found in .cairn/journal/")
+            Error::usage("no apply journal found in .spoor/journal/")
         })?
     } else {
         let p = journal_dir.join(format!("{journal_arg}.jsonl"));
@@ -221,7 +234,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
     };
     let lines = crate::journal::read(&path)?;
     let Some(begin) = lines.first() else {
-        return Err(Error::usage(format!("{} is not a cairn journal", path.display())));
+        return Err(Error::usage(format!("{} is not a spoor journal", path.display())));
     };
     if begin.value["rollback_of"].is_string() {
         return Err(Error::usage(
@@ -234,7 +247,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
             .ok_or_else(|| Error::usage("journal missing target_root"))?,
     );
     let canonical_max_size =
-        crate::config::Config::load(&target_root.join(crate::ledger::CAIRN_DIR))
+        crate::config::Config::load(&target_root.join(crate::ledger::SPOOR_DIR))
             .unwrap_or_default()
             .canonical_max_size;
     let apply_id = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -245,12 +258,14 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
         if l.state != "done" || l.inverse_is_null() {
             continue;
         }
+        let mut inverse = l.value["inverse"].clone();
+        unlegacy_paths(&mut inverse);
         dones.push(DoneOp {
             seq: l.seq,
             op: l.op.clone(),
             hash_after: l.value["hash_after"].as_str().map(str::to_string),
             link_after: l.value["link_after"].as_str().map(str::to_string),
-            inverse: l.value["inverse"].clone(),
+            inverse,
         });
     }
     dones.sort_by_key(|d| std::cmp::Reverse(d.seq));
@@ -350,7 +365,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
             };
             let src = target_root.join(rel);
             let dest = target_root
-                .join(".cairn/quarantine")
+                .join(".spoor/quarantine")
                 .join(&batch)
                 .join(rel);
             if lstat(&src).is_some() {
@@ -365,7 +380,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
                 }
                 quarantined.push(crate::quarantine::Record {
                     path: rel.to_string(),
-                    dest: format!(".cairn/quarantine/{batch}/{rel}"),
+                    dest: format!(".spoor/quarantine/{batch}/{rel}"),
                     hash: None,
                 });
             }

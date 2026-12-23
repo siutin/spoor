@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{cairn, cairn_at, cairn_stdin};
+use common::{spoor, spoor_at, spoor_stdin};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -23,7 +23,7 @@ fn write(p: &Path, data: &[u8]) {
     std::fs::write(p, data).unwrap();
 }
 
-/// Every path under `dir` (including dirs and symlinks, excluding `.cairn`),
+/// Every path under `dir` (including dirs and symlinks, excluding `.spoor`),
 /// sorted for determinism.
 fn walk_all(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -33,7 +33,7 @@ fn walk_all(dir: &Path) -> Vec<PathBuf> {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd {
             let p = e.unwrap().path();
-            if p.file_name().unwrap() == ".cairn" && p.parent().unwrap() == dir {
+            if p.file_name().unwrap() == ".spoor" && p.parent().unwrap() == dir {
                 continue;
             }
             if p.is_dir() && !p.is_symlink() {
@@ -74,16 +74,16 @@ fn stamped_desired(build: impl Fn(&Path)) -> (TempDir, PathBuf) {
     let t = TempDir::new().unwrap();
     build(t.path());
     norm_mtimes(t.path(), 1_600_000_000);
-    let (code, _o, e) = cairn(t.path(), &["init", "."]);
+    let (code, _o, e) = spoor(t.path(), &["init", "."]);
     assert_eq!(code, 0, "init: {e}");
-    let arch = t.path().join("desired.cairn.tar.zst");
-    let (code, _o, e) = cairn(t.path(), &["stamp", arch.to_str().unwrap()]);
+    let arch = t.path().join("desired.spoor.tar.zst");
+    let (code, _o, e) = spoor(t.path(), &["stamp", arch.to_str().unwrap()]);
     assert_eq!(code, 0, "stamp: {e}");
     (t, arch)
 }
 
 fn plan_to(cwd: &Path, target: &Path, desired: &Path, plan_out: &Path) -> (i32, String, String) {
-    cairn(
+    spoor(
         cwd,
         &[
             "plan",
@@ -118,9 +118,9 @@ fn ops_named<'p>(plan: &'p Value, name: &str) -> Vec<&'p Value> {
         .collect()
 }
 
-/// `cairn compare <a> <b> --format json` — both plain dirs or archives.
+/// `spoor compare <a> <b> --format json` — both plain dirs or archives.
 fn compare_json(cwd: &Path, a: &Path, b: &Path) -> (i32, Value) {
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         cwd,
         &[
             "compare",
@@ -144,7 +144,7 @@ fn diffs(report: &Value) -> Vec<&Value> {
         .collect()
 }
 
-/// Content multiset of everything under `dir` INCLUDING `.cairn` (quarantine
+/// Content multiset of everything under `dir` INCLUDING `.spoor` (quarantine
 /// survivors count). Files → bytes; symlinks → b"link:"+target.
 fn content_bag(dir: &Path) -> BTreeMap<Vec<u8>, usize> {
     let mut bag = BTreeMap::new();
@@ -187,7 +187,7 @@ fn assert_no_content_loss(before: &BTreeMap<Vec<u8>, usize>, after: &BTreeMap<Ve
 }
 
 fn journals(target: &Path) -> Vec<PathBuf> {
-    let dir = target.join(".cairn/journal");
+    let dir = target.join(".spoor/journal");
     let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -255,7 +255,7 @@ fn conflict_pair(policy: &str) -> Pair {
         "plan.json",
     ];
     argv.extend(args);
-    let (code, _o, e) = cairn(tmp.path(), &argv);
+    let (code, _o, e) = spoor(tmp.path(), &argv);
     assert!(code == 0 || code == 1, "plan failed: {e}");
     assert!(plan_path.exists());
     Pair { _tmp: tmp, target, desired_arch: arch, _desired: desired }
@@ -373,10 +373,10 @@ fn plan_blocked_restore_for_manifest_only_source() {
     let d = TempDir::new().unwrap();
     write(&d.path().join("present.txt"), b"data\n");
     write(&d.path().join("gone-from-target.txt"), b"missing\n");
-    let (code, _o, e) = cairn(d.path(), &["init", "."]);
+    let (code, _o, e) = spoor(d.path(), &["init", "."]);
     assert_eq!(code, 0, "{e}");
     let mf = d.path().join("desired.manifest.json");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         d.path(),
         &["stamp", mf.to_str().unwrap(), "--manifest-only"],
     );
@@ -385,9 +385,9 @@ fn plan_blocked_restore_for_manifest_only_source() {
     write(&target.join("present.txt"), b"data\n");
     norm_mtimes(d.path(), 1_600_000_000);
     // re-stamp after mtime normalization so manifest meta matches
-    let (code, _o, e) = cairn(d.path(), &["scan"]);
+    let (code, _o, e) = spoor(d.path(), &["scan"]);
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         d.path(),
         &["stamp", mf.to_str().unwrap(), "--manifest-only"],
     );
@@ -429,7 +429,7 @@ fn plan_empty_when_converged() {
 fn apply_converges_except_accounted_conflicts() {
     let pair = conflict_pair("");
     let plan_path = pair._tmp.path().join("plan.json");
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         pair._tmp.path(),
         &["apply", plan_path.to_str().unwrap(), "--yes"],
     );
@@ -467,7 +467,7 @@ fn apply_converges_except_accounted_conflicts() {
 fn apply_journal_write_ahead_and_layout() {
     let pair = conflict_pair("");
     let plan_path = pair._tmp.path().join("plan.json");
-    let (code, _o, _e) = cairn(
+    let (code, _o, _e) = spoor(
         pair._tmp.path(),
         &["apply", plan_path.to_str().unwrap(), "--yes"],
     );
@@ -491,8 +491,8 @@ fn apply_journal_write_ahead_and_layout() {
             "seq {s} has intent but no outcome"
         );
     }
-    // Quarantine landed under .cairn/quarantine/batch-*/ with the index.
-    let qdir = pair.target.join(".cairn/quarantine");
+    // Quarantine landed under .spoor/quarantine/batch-*/ with the index.
+    let qdir = pair.target.join(".spoor/quarantine");
     let batches: Vec<_> = std::fs::read_dir(&qdir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -511,7 +511,7 @@ fn apply_resume_after_crash() {
     let pair = conflict_pair("");
     let plan_path = pair._tmp.path().join("plan.json");
     // Answer 'y' for the first two ops then EOF → aborts mid-run.
-    let (code, _o, _e) = cairn_stdin(
+    let (code, _o, _e) = spoor_stdin(
         pair._tmp.path(),
         &["apply", plan_path.to_str().unwrap()],
         "y\ny\n",
@@ -538,7 +538,7 @@ fn apply_resume_after_crash() {
     };
     std::fs::write(&js[0], keep.join("\n") + "\n").unwrap();
 
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         pair._tmp.path(),
         &["apply", plan_path.to_str().unwrap(), "--yes"],
     );
@@ -568,7 +568,7 @@ fn apply_skips_drifted_op_with_warning() {
     assert_eq!(c, 1, "{e}");
     // Drift: edit the file the MOVE op depends on, post-plan.
     write(&target.join("old.txt"), b"drifted!\n");
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
@@ -587,10 +587,10 @@ fn apply_refuses_blocked_without_flag() {
     let target = tmp.path().join("target");
     let d = TempDir::new().unwrap();
     write(&d.path().join("missing.txt"), b"m\n");
-    let (code, _o, e) = cairn(d.path(), &["init", "."]);
+    let (code, _o, e) = spoor(d.path(), &["init", "."]);
     assert_eq!(code, 0, "{e}");
     let mf = d.path().join("desired.manifest.json");
-    let (code, _o, e) = cairn(d.path(), &["stamp", mf.to_str().unwrap(), "--manifest-only"]);
+    let (code, _o, e) = spoor(d.path(), &["stamp", mf.to_str().unwrap(), "--manifest-only"]);
     assert_eq!(code, 0, "{e}");
     std::fs::create_dir_all(&target).unwrap();
     norm_mtimes(&target, 1_600_000_000);
@@ -598,9 +598,9 @@ fn apply_refuses_blocked_without_flag() {
     let (c, _o, e) = plan_to(tmp.path(), &target, &mf, &plan_path);
     assert_eq!(c, 1, "{e}");
 
-    let (code, _o, e) = cairn(tmp.path(), &["apply", "p.json", "--yes"]);
+    let (code, _o, e) = spoor(tmp.path(), &["apply", "p.json", "--yes"]);
     assert_eq!(code, 2, "blocked ops without --skip-blocked must refuse: {e}");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         tmp.path(),
         &["apply", "p.json", "--yes", "--skip-blocked"],
     );
@@ -617,7 +617,7 @@ fn conflict_setup(policy: &str) -> Pair {
 #[test]
 fn policy_keep_both() {
     let pair = conflict_setup("keep-both");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
@@ -639,7 +639,7 @@ fn policy_keep_both() {
 #[test]
 fn policy_quarantine() {
     let pair = conflict_setup("quarantine");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
@@ -650,7 +650,7 @@ fn policy_quarantine() {
         .filter_map(|e| e.ok())
         .any(|e| e.file_name().to_string_lossy().starts_with("mod.txt.conflict-")));
     // Local edit is preserved in quarantine.
-    let q = pair.target.join(".cairn/quarantine");
+    let q = pair.target.join(".spoor/quarantine");
     let mut found = false;
     for b in std::fs::read_dir(&q).unwrap().filter_map(|e| e.ok()) {
         let p = b.path().join("mod.txt");
@@ -664,7 +664,7 @@ fn policy_quarantine() {
 #[test]
 fn policy_ours() {
     let pair = conflict_setup("ours");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
@@ -679,13 +679,13 @@ fn policy_ours() {
 #[test]
 fn policy_theirs_still_quarantines() {
     let pair = conflict_setup("theirs");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
     assert_eq!(code, 0, "{e}");
     assert_eq!(std::fs::read(pair.target.join("mod.txt")).unwrap(), b"desired version\n");
-    let q = pair.target.join(".cairn/quarantine");
+    let q = pair.target.join(".spoor/quarantine");
     let mut found = false;
     for b in std::fs::read_dir(&q).unwrap().filter_map(|e| e.ok()) {
         if b.path().join("mod.txt").exists() {
@@ -699,7 +699,7 @@ fn policy_theirs_still_quarantines() {
 fn interactive_prompts() {
     let pair = conflict_pair("");
     // decline first, accept second, all-for-third
-    let (code, _o, e) = cairn_stdin(
+    let (code, _o, e) = spoor_stdin(
         pair._tmp.path(),
         &["apply", "plan.json"],
         "n\ny\na\n",
@@ -714,7 +714,7 @@ fn interactive_prompts() {
 #[test]
 fn interactive_quit_aborts_remaining() {
     let pair = conflict_pair("");
-    let (code, _o, e) = cairn_stdin(
+    let (code, _o, e) = spoor_stdin(
         pair._tmp.path(),
         &["apply", "plan.json"],
         "y\nq\n",
@@ -731,12 +731,12 @@ fn rollback_bit_for_bit() {
     let pair = conflict_pair("");
     let snap = pair._tmp.path().join("snap");
     cp_a(&pair.target, &snap);
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
     assert_eq!(code, 0, "{e}");
-    let (code, out, err) = cairn_at(&pair.target, &["rollback", "latest"]);
+    let (code, out, err) = spoor_at(&pair.target, &["rollback", "latest"]);
     assert_eq!(code, 0, "rollback: {out} {err}");
     let (code, report) = compare_json(pair._tmp.path(), &pair.target, &snap);
     let ds = diffs(&report);
@@ -747,14 +747,14 @@ fn rollback_bit_for_bit() {
 #[test]
 fn rollback_refuses_on_divergence() {
     let pair = conflict_pair("");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
     assert_eq!(code, 0, "{e}");
     // Diverge: edit a file the apply created/moved.
     write(&pair.target.join("moved.txt"), b"post-apply edit\n");
-    let (code, _o, err) = cairn_at(&pair.target, &["rollback", "latest"]);
+    let (code, _o, err) = spoor_at(&pair.target, &["rollback", "latest"]);
     assert_ne!(code, 0, "divergent rollback must refuse");
     assert!(err.contains("diverged"), "{err}");
     // File untouched.
@@ -767,17 +767,17 @@ fn rollback_refuses_on_divergence() {
 #[test]
 fn rollback_force_quarantines_divergent() {
     let pair = conflict_pair("");
-    let (code, _o, e) = cairn(
+    let (code, _o, e) = spoor(
         pair._tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
     assert_eq!(code, 0, "{e}");
     write(&pair.target.join("moved.txt"), b"post-apply edit\n");
-    let (code, out, err) = cairn_at(&pair.target, &["rollback", "latest", "--force"]);
+    let (code, out, err) = spoor_at(&pair.target, &["rollback", "latest", "--force"]);
     assert_eq!(code, 0, "force rollback: {out} {err}");
     // Divergent edit preserved in quarantine; original content restored at
     // its pre-apply path (old.txt).
-    let q = pair.target.join(".cairn/quarantine");
+    let q = pair.target.join(".spoor/quarantine");
     let mut found = false;
     for b in std::fs::read_dir(&q).unwrap().filter_map(|e| e.ok()) {
         let p = b.path().join("moved.txt");
@@ -828,14 +828,14 @@ fn adversarial_zero_loss() {
     let plan_path = tmp.path().join("plan.json");
     let (c, _o, e) = plan_to(tmp.path(), &target, &arch, &plan_path);
     assert!(c == 0 || c == 1, "plan crashed: {e}");
-    let (code, out, err) = cairn(tmp.path(), &["apply", "plan.json", "--yes"]);
+    let (code, out, err) = spoor(tmp.path(), &["apply", "plan.json", "--yes"]);
     // May fail on the unreadable dir — but must not crash or lose content.
     assert!(code == 0 || code == 1, "apply crashed: {out} {err}");
     let after = content_bag(&target);
     assert_no_content_loss(&before, &after);
     // The locked dir itself survived — in place or in quarantine.
     let locked_ok = target.join("locked").exists()
-        || std::fs::read_dir(target.join(".cairn/quarantine"))
+        || std::fs::read_dir(target.join(".spoor/quarantine"))
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
                     .any(|b| b.path().join("locked").exists())
@@ -850,7 +850,7 @@ fn adversarial_zero_loss() {
         .unwrap();
     }
     // If it was quarantined, restore read perms there too for cleanup.
-    if let Ok(rd) = std::fs::read_dir(target.join(".cairn/quarantine")) {
+    if let Ok(rd) = std::fs::read_dir(target.join(".spoor/quarantine")) {
         for b in rd.filter_map(|e| e.ok()) {
             let _ = std::fs::set_permissions(
                 b.path().join("locked"),
@@ -1016,10 +1016,10 @@ fn property_seed(seed: u64) -> Result<(), String> {
     let k = 2 + rng.below(5) as usize;
     mutate(&mut rng, &desired, k);
     norm_mtimes(&desired, 1_600_000_000);
-    let (code, _o, e) = cairn(&desired, &["init", "."]);
+    let (code, _o, e) = spoor(&desired, &["init", "."]);
     assert_eq!(code, 0, "init: {e}");
-    let arch = desired.join("t1.cairn.tar.zst");
-    let (code, _o, e) = cairn(&desired, &["stamp", arch.to_str().unwrap()]);
+    let arch = desired.join("t1.spoor.tar.zst");
+    let (code, _o, e) = spoor(&desired, &["stamp", arch.to_str().unwrap()]);
     assert_eq!(code, 0, "stamp: {e}");
 
     // Target side: copy T0, apply different drift mutations.
@@ -1038,7 +1038,7 @@ fn property_seed(seed: u64) -> Result<(), String> {
     if !(c == 0 || c == 1) {
         return Err(format!("plan failed: {e}"));
     }
-    let (code, out, err) = cairn(
+    let (code, out, err) = spoor(
         tmp.path(),
         &["apply", "plan.json", "--yes"],
     );
@@ -1096,7 +1096,7 @@ fn property_seed(seed: u64) -> Result<(), String> {
     }
 
     // Rollback round-trip → identical to pre-apply snapshot.
-    let (code, out, err) = cairn_at(&target, &["rollback", "latest"]);
+    let (code, out, err) = spoor_at(&target, &["rollback", "latest"]);
     if code != 0 {
         return Err(format!("rollback exit {code}: {out} {err}"));
     }

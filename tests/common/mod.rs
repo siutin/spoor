@@ -7,13 +7,13 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-/// Run the cairn binary with args; returns (exit_code, stdout, stderr).
-pub fn cairn(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_cairn"))
+/// Run the spoor binary with args; returns (exit_code, stdout, stderr).
+pub fn spoor(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_spoor"))
         .args(args)
         .current_dir(dir)
         .output()
-        .expect("spawn cairn");
+        .expect("spawn spoor");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -21,24 +21,24 @@ pub fn cairn(dir: &Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-/// Run the cairn binary with piped stdin (interactive-mode tests).
-pub fn cairn_stdin(dir: &Path, args: &[&str], input: &str) -> (i32, String, String) {
+/// Run the spoor binary with piped stdin (interactive-mode tests).
+pub fn spoor_stdin(dir: &Path, args: &[&str], input: &str) -> (i32, String, String) {
     use std::io::Write;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cairn"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_spoor"))
         .args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn cairn");
+        .expect("spawn spoor");
     child
         .stdin
         .as_mut()
         .unwrap()
         .write_all(input.as_bytes())
         .unwrap();
-    let out = child.wait_with_output().expect("wait cairn");
+    let out = child.wait_with_output().expect("wait spoor");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -46,14 +46,14 @@ pub fn cairn_stdin(dir: &Path, args: &[&str], input: &str) -> (i32, String, Stri
     )
 }
 
-/// Run cairn with extra environment variables on the child (e.g. HOME).
-pub fn cairn_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cairn"));
+/// Run spoor with extra environment variables on the child (e.g. HOME).
+pub fn spoor_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_spoor"));
     cmd.args(args).current_dir(dir);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().expect("spawn cairn");
+    let out = cmd.output().expect("spawn spoor");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -61,12 +61,12 @@ pub fn cairn_with_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32,
     )
 }
 
-/// Run cairn with --root pointing elsewhere (cwd-independent).
-pub fn cairn_at(root: &Path, args: &[&str]) -> (i32, String, String) {
+/// Run spoor with --root pointing elsewhere (cwd-independent).
+pub fn spoor_at(root: &Path, args: &[&str]) -> (i32, String, String) {
     let mut full = vec!["--root"];
     full.push(root.to_str().unwrap());
     full.extend_from_slice(args);
-    cairn(root, &full)
+    spoor(root, &full)
 }
 
 /// The P1 acceptance fixture: files, a large file, symlinks, a dangling
@@ -104,7 +104,7 @@ impl Fixture {
     }
 
     pub fn init(&self) -> (i32, String, String) {
-        cairn(&self.root(), &["init", "."])
+        spoor(&self.root(), &["init", "."])
     }
 
     pub fn init_quiet(&self) {
@@ -113,11 +113,11 @@ impl Fixture {
     }
 
     pub fn scan(&self) -> (i32, String, String) {
-        cairn(&self.root(), &["scan"])
+        spoor(&self.root(), &["scan"])
     }
 
     pub fn status(&self) -> (i32, String, String) {
-        cairn(&self.root(), &["status"])
+        spoor(&self.root(), &["status"])
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
@@ -125,9 +125,9 @@ impl Fixture {
     }
 }
 
-/// Read the ledger's events table via `cairn log --json`.
+/// Read the ledger's events table via `spoor log --json`.
 pub fn events_json(root: &Path) -> Vec<serde_json::Value> {
-    let (code, out, err) = cairn(root, &["log", "--json"]);
+    let (code, out, err) = spoor(root, &["log", "--json"]);
     assert_eq!(code, 0, "log failed: {err}");
     serde_json::from_str(&out).unwrap()
 }

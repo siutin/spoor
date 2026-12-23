@@ -77,11 +77,11 @@ fn delete_then_gc() {
     let deletes = events_of_kind(&f.root(), "delete");
     assert!(deletes.iter().any(|e| e["path"] == "big.bin"));
     // tombstone exists; gc with 0s removes it
-    let (code, out, err) = cairn(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
+    let (code, out, err) = spoor(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("removed 1"), "{out}");
     // second gc is a no-op
-    let (_c, out, _e) = cairn(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
+    let (_c, out, _e) = spoor(&f.root(), &["gc", "--tombstones-older-than", "0s"]);
     assert!(out.contains("removed 0"), "{out}");
 }
 
@@ -89,7 +89,7 @@ fn delete_then_gc() {
 fn symlinks_hardlinks_xattrs_recorded() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, out, err) = cairn(&f.root(), &["manifest", "--no-chunks"]);
+    let (code, out, err) = spoor(&f.root(), &["manifest", "--no-chunks"]);
     assert_eq!(code, 0, "{err}");
     let m: serde_json::Value = serde_json::from_str(&out).unwrap();
     let entries = m["entries"].as_array().unwrap();
@@ -133,7 +133,7 @@ fn unicode_and_whitespace_paths() {
     std::fs::write(f.path("trail space .txt"), "x").unwrap();
     std::fs::write(f.path("naïve ☃.txt"), "y").unwrap();
     f.init_quiet();
-    let (code, out, _e) = cairn(&f.root(), &["manifest", "--no-chunks"]);
+    let (code, out, _e) = spoor(&f.root(), &["manifest", "--no-chunks"]);
     assert_eq!(code, 0);
     assert!(out.contains("trail space .txt"));
     assert!(out.contains("naïve ☃.txt"));
@@ -191,17 +191,17 @@ fn status_is_read_only() {
 fn scan_exit_code_flag() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, _o, _e) = cairn(&f.root(), &["scan", "--exit-code"]);
+    let (code, _o, _e) = spoor(&f.root(), &["scan", "--exit-code"]);
     assert_eq!(code, 0, "no changes → 0");
     std::fs::write(f.path("x.txt"), "x").unwrap();
-    let (code, _o, _e) = cairn(&f.root(), &["scan", "--exit-code"]);
+    let (code, _o, _e) = spoor(&f.root(), &["scan", "--exit-code"]);
     assert_eq!(code, 1, "changes → 1 with --exit-code");
 }
 
 #[test]
-fn no_cairn_root_errors() {
+fn no_spoor_root_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    let (code, _o, err) = cairn(tmp.path(), &["scan"]);
+    let (code, _o, err) = spoor(tmp.path(), &["scan"]);
     assert_eq!(code, 2, "scan without ledger → usage error: {err}");
     assert!(err.contains("init"), "{err}");
 }

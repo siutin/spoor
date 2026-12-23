@@ -397,34 +397,35 @@ pub struct ScanOpts {
     pub rebuild: bool,
 }
 
-/// `cairn init [path] [--force]`
+/// `spoor init [path] [--force]`
 pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     let root = path.canonicalize().map_err(|e| {
         Error::usage(format!("init path {}: {e}", path.display()))
     })?;
-    let cairn_dir = root.join(".cairn");
-    if cairn_dir.exists() {
+    crate::ledger::migrate_state_dir(&root)?;
+    let state_dir = root.join(".spoor");
+    if state_dir.exists() {
         if !force {
             return Err(Error::usage(format!(
                 "{} already exists (use --force to re-initialize)",
-                cairn_dir.display()
+                state_dir.display()
             )));
         }
-        eprintln!("re-initializing {}; preserving journal/ and quarantine/", cairn_dir.display());
+        eprintln!("re-initializing {}; preserving journal/ and quarantine/", state_dir.display());
         // Remove ledger + config, keep journal/ and quarantine/.
-        let _ = fs::remove_file(cairn_dir.join("ledger.sqlite"));
-        let _ = fs::remove_file(cairn_dir.join("ledger.sqlite-wal"));
-        let _ = fs::remove_file(cairn_dir.join("ledger.sqlite-shm"));
+        let _ = fs::remove_file(state_dir.join("ledger.sqlite"));
+        let _ = fs::remove_file(state_dir.join("ledger.sqlite-wal"));
+        let _ = fs::remove_file(state_dir.join("ledger.sqlite-shm"));
     } else {
-        fs::create_dir_all(&cairn_dir)?;
+        fs::create_dir_all(&state_dir)?;
     }
-    fs::create_dir_all(cairn_dir.join("quarantine"))?;
-    fs::create_dir_all(cairn_dir.join("journal"))?;
-    let cfg_path = cairn_dir.join(CONFIG_FILE);
+    fs::create_dir_all(state_dir.join("quarantine"))?;
+    fs::create_dir_all(state_dir.join("journal"))?;
+    let cfg_path = state_dir.join(CONFIG_FILE);
     if !cfg_path.exists() {
         fs::write(&cfg_path, crate::config::DEFAULT_CONFIG_TOML)?;
     }
-    let cfg = Config::load(&cairn_dir)?;
+    let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::create(&root)?;
     let scan_id = ledger.begin_scan("init")?;
     let out = scan_tree(&root, &cfg, 0)?;
@@ -447,7 +448,7 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     let c = crate::reconcile_scan::summarize(&changes);
     println!(
         "initialized {} — {} entries recorded ({} files, {} dirs, {} bytes)",
-        cairn_dir.display(),
+        state_dir.display(),
         out.state.entries.len(),
         out.state.count_files(),
         out.state.count_dirs(),
@@ -459,13 +460,13 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// `cairn scan [--exit-code] [--rebuild]`
+/// `spoor scan [--exit-code] [--rebuild]`
 pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
     if opts.rebuild {
         rebuild_ledger(root)?;
     }
-    let cairn_dir = root.join(".cairn");
-    let cfg = Config::load(&cairn_dir)?;
+    let state_dir = root.join(".spoor");
+    let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::open(root)?;
     let scan_id = ledger.begin_scan("scan")?;
     let out = match scan_tree(root, &cfg, opts.jobs) {
@@ -534,11 +535,11 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
     Ok(0)
 }
 
-/// `cairn status` — read-only: diff the live tree against the ledger
+/// `spoor status` — read-only: diff the live tree against the ledger
 /// without writing anything (no scan row, no events).
 pub fn cmd_status(root: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
-    let cairn_dir = root.join(".cairn");
-    let cfg = Config::load(&cairn_dir)?;
+    let state_dir = root.join(".spoor");
+    let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::open(root)?;
     let prev = ledger.load_entries()?;
     let out = scan_tree(root, &cfg, jobs)?;
@@ -587,26 +588,26 @@ pub fn cmd_status(root: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i
     }
 }
 
-/// `cairn scan --rebuild`: move a corrupt/unwanted ledger aside and rebuild
+/// `spoor scan --rebuild`: move a corrupt/unwanted ledger aside and rebuild
 /// from a fresh scan. Event history is lost; current state is rebuilt.
 fn rebuild_ledger(root: &Path) -> Result<()> {
-    let cairn_dir = root.join(".cairn");
-    if !cairn_dir.is_dir() {
+    let state_dir = root.join(".spoor");
+    if !state_dir.is_dir() {
         return Err(Error::usage(format!(
-            "not a cairn root: {} has no .cairn/",
+            "not a spoor root: {} has no .spoor/",
             root.display()
         )));
     }
-    let ledger_file = cairn_dir.join("ledger.sqlite");
+    let ledger_file = state_dir.join("ledger.sqlite");
     if ledger_file.exists() {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let bak = cairn_dir.join(format!("ledger.sqlite.rebuilt-{ts}"));
+        let bak = state_dir.join(format!("ledger.sqlite.rebuilt-{ts}"));
         fs::rename(&ledger_file, &bak)?;
-        let _ = fs::remove_file(cairn_dir.join("ledger.sqlite-wal"));
-        let _ = fs::remove_file(cairn_dir.join("ledger.sqlite-shm"));
+        let _ = fs::remove_file(state_dir.join("ledger.sqlite-wal"));
+        let _ = fs::remove_file(state_dir.join("ledger.sqlite-shm"));
         eprintln!("old ledger moved to {}", bak.display());
     }
     // Recreate schema before the scan proceeds.

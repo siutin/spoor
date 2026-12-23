@@ -11,10 +11,10 @@ use common::*;
 /// Init a ledgered tree, stamp a baseline archive for compare, apply fs
 /// changes, then scan. Returns the stamp path.
 fn init_stamp(root: &std::path::Path) -> std::path::PathBuf {
-    let (code, _o, e) = cairn(root, &["init", "."]);
+    let (code, _o, e) = spoor(root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
-    let stamp = root.parent().unwrap().join("base.cairn.tar.zst");
-    let (code, _o, e) = cairn(root, &["stamp", stamp.to_str().unwrap()]);
+    let stamp = root.parent().unwrap().join("base.spoor.tar.zst");
+    let (code, _o, e) = spoor(root, &["stamp", stamp.to_str().unwrap()]);
     assert_eq!(code, 0, "{e}");
     stamp
 }
@@ -39,7 +39,7 @@ fn distance_resolvable_duplicate_pairs_the_same_way() {
     std::fs::write(root.join("d1/g.txt"), b"dup-content\n").unwrap();
     std::fs::remove_file(root.join("d1/f.txt")).unwrap();
     std::fs::remove_file(root.join("d2/f.txt")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     // Scan attributes d1/f.txt → d1/g.txt (uniquely nearest in the group);
@@ -50,7 +50,7 @@ fn distance_resolvable_duplicate_pairs_the_same_way() {
     assert_eq!(moves[0]["path"], "d1/g.txt");
 
     // Compare of the same two states reports the identical MOVED pair.
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         &root,
         &["compare", stamp.to_str().unwrap(), ".", "--format", "json"],
     );
@@ -85,7 +85,7 @@ fn tied_duplicate_is_ambiguous_in_both() {
         std::fs::write(root.join(format!("{d}/x.txt")), b"dup-content\n").unwrap();
     }
     std::fs::remove_file(root.join("a.txt")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     // Scan: no fabricated move — plain delete + creates.
@@ -99,7 +99,7 @@ fn tied_duplicate_is_ambiguous_in_both() {
     }
 
     // Compare: AMBIGUOUS record, zero MOVED.
-    let (code, o, e) = cairn(
+    let (code, o, e) = spoor(
         &root,
         &["compare", stamp.to_str().unwrap(), ".", "--format", "json"],
     );
@@ -136,7 +136,7 @@ fn recycled_inode_without_overlap_is_delete_create() {
     // example-vault shape: a large html, multi-chunk.
     let html: Vec<u8> = (0..116_651u32).map(|i| (i % 253) as u8).collect();
     std::fs::write(root.join("page.html"), &html).unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     // rsync-style delete + unrelated create.
@@ -148,7 +148,7 @@ fn recycled_inode_without_overlap_is_delete_create() {
     // real (dev,inode).
     let m = std::fs::metadata(root.join("notes.md")).unwrap();
     let st = std::process::Command::new("sqlite3")
-        .arg(root.join(".cairn/ledger.sqlite"))
+        .arg(root.join(".spoor/ledger.sqlite"))
         .arg(format!(
             "UPDATE entries SET dev={}, inode={} WHERE path='page.html'",
             m.dev(),
@@ -162,7 +162,7 @@ fn recycled_inode_without_overlap_is_delete_create() {
         String::from_utf8_lossy(&st.stderr)
     );
 
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     let moves = events_of_kind(&root, "move");
     assert_eq!(

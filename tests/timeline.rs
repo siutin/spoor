@@ -1,4 +1,4 @@
-//! Spec 012 acceptance tests — `cairn timeline`.
+//! Spec 012 acceptance tests — `spoor timeline`.
 //!
 //! Events-sourced windowed history: window per scan, dir-move collapse via
 //! the shared pairing aggregation, --path/--since/--until bounds, --net
@@ -14,7 +14,7 @@ use common::*;
 /// is the only way to get intra-window redundancy without the watcher).
 fn sql(root: &Path, stmt: &str) {
     let out = std::process::Command::new("sqlite3")
-        .arg(root.join(".cairn/ledger.sqlite"))
+        .arg(root.join(".spoor/ledger.sqlite"))
         .arg(stmt)
         .output()
         .unwrap();
@@ -28,7 +28,7 @@ fn sql(root: &Path, stmt: &str) {
 fn timeline(root: &Path, args: &[&str]) -> (i32, String, String) {
     let mut a = vec!["timeline"];
     a.extend_from_slice(args);
-    cairn(root, &a)
+    spoor(root, &a)
 }
 
 /// Acceptance 1: build/scan, mutate (5-file dir move, edit, create,
@@ -47,7 +47,7 @@ fn windows_counts_collapse_and_meta() {
     std::fs::write(root.join("main.txt"), b"main v1\n").unwrap();
     std::fs::write(root.join("del.txt"), b"bye\n").unwrap();
     std::fs::write(root.join("keep.txt"), b"keep\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     std::fs::rename(root.join("docs"), root.join("archive")).unwrap();
@@ -56,11 +56,11 @@ fn windows_counts_collapse_and_meta() {
     std::fs::remove_file(root.join("del.txt")).unwrap();
     std::fs::write(root.join("keep.txt"), b"keep\n").unwrap(); // mtime only
     std::thread::sleep(std::time::Duration::from_millis(2));
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     std::fs::write(root.join("second.txt"), b"second\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &[]);
@@ -103,12 +103,12 @@ fn path_filter_narrows_windows() {
     std::fs::write(root.join("in/a.txt"), b"a\n").unwrap();
     std::fs::write(root.join("in/b.txt"), b"b\n").unwrap();
     std::fs::write(root.join("out.txt"), b"out\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     std::fs::write(root.join("in/c.txt"), b"c\n").unwrap();
     std::fs::write(root.join("out2.txt"), b"out2\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &["--path", "in"]);
@@ -120,7 +120,7 @@ fn path_filter_narrows_windows() {
 
     // old_path side: move out of `in` still matches.
     std::fs::rename(root.join("in/b.txt"), root.join("elsewhere.txt")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     let (code, out, e) = timeline(&root, &["--path", "in"]);
     assert_eq!(code, 0, "{e}");
@@ -136,9 +136,9 @@ fn net_folds_redundant_sequences() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(&root, &["scan"]); // clean scan 2
+    let (code, _o, e) = spoor(&root, &["scan"]); // clean scan 2
     assert_eq!(code, 0, "{e}");
 
     // Synthetic scan-2 events: create+delete of tmp, a→b→c chain,
@@ -179,9 +179,9 @@ fn clean_scan_hidden_unless_show_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("a.txt"), b"a\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(&root, &["scan"]); // clean scan 2
+    let (code, _o, e) = spoor(&root, &["scan"]); // clean scan 2
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &[]);
@@ -201,12 +201,12 @@ fn json_complete_beyond_display_cap() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
     for i in 0..60 {
         std::fs::write(root.join(format!("n{i:03}.txt")), format!("n{i}\n")).unwrap();
     }
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     // Human: 50 event lines then the overflow note.
@@ -262,13 +262,13 @@ fn works_without_checkpoints() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("a.txt"), b"a\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
     std::fs::write(root.join("b.txt"), b"b\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
-    assert!(root.join(".cairn/checkpoints").is_dir());
-    std::fs::remove_dir_all(root.join(".cairn/checkpoints")).unwrap();
+    assert!(root.join(".spoor/checkpoints").is_dir());
+    std::fs::remove_dir_all(root.join(".spoor/checkpoints")).unwrap();
 
     let (code, out, e) = timeline(&root, &[]);
     assert_eq!(code, 0, "{e}");
@@ -289,11 +289,11 @@ fn works_without_checkpoints() {
 /// delete+create into the pre-013 shape: a single hash_changed move event.
 fn uncorroborated_move_fixture(root: &Path, path: &str, old: &[u8], new_path: &str, new: &[u8]) {
     std::fs::write(root.join(path), old).unwrap();
-    let (code, _o, e) = cairn(root, &["init", "."]);
+    let (code, _o, e) = spoor(root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
     std::fs::remove_file(root.join(path)).unwrap();
     std::fs::write(root.join(new_path), new).unwrap();
-    let (code, _o, e) = cairn(root, &["scan"]);
+    let (code, _o, e) = spoor(root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     // A pre-013 ledger recorded an inode-only move here; reproduce that
     // history (events are append-only, so timeline must correct at
@@ -406,7 +406,7 @@ fn missing_checkpoint_flags_unavailable() {
         "notes.md",
         &blob(7_968, 7_968),
     );
-    std::fs::remove_dir_all(root.join(".cairn/checkpoints")).unwrap();
+    std::fs::remove_dir_all(root.join(".spoor/checkpoints")).unwrap();
 
     let (code, out, e) = timeline(&root, &[]);
     assert_eq!(code, 0, "{e}");
@@ -431,13 +431,13 @@ fn hash_unchanged_move_needs_no_corroboration() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("a.txt"), b"same\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
     std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     // Prove no checkpoint reads happen: remove them entirely.
-    std::fs::remove_dir_all(root.join(".cairn/checkpoints")).unwrap();
+    std::fs::remove_dir_all(root.join(".spoor/checkpoints")).unwrap();
 
     let (code, out, e) = timeline(&root, &[]);
     assert_eq!(code, 0, "{e}");
@@ -499,17 +499,17 @@ fn impossible_move_renders_as_delete_create_with_note() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("page.html"), blob(0, 116_651)).unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
     // Scan 2: the source is legitimately deleted — checkpoint 2 exists
     // and proves 'page.html' was gone before scan 3's window opened.
     std::fs::remove_file(root.join("page.html")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     // Scan 3: a new file lands on the recycled inode; inject the pre-013
     // move event a recycled-inode pairing would have recorded.
     std::fs::write(root.join("notes.md"), blob(7_968, 7_968)).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     sql(
         &root,
@@ -591,7 +591,7 @@ fn event_lines_show_file_mtime_and_sort_by_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     // Minute-aligned mtimes. Path order (event id order) is aa < mm < zz,
@@ -605,7 +605,7 @@ fn event_lines_show_file_mtime_and_sort_by_it() {
     set_mtime(&root, "zz_early.txt", m1);
     set_mtime(&root, "mm_mid.txt", m2);
     set_mtime(&root, "aa_late.txt", m3);
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &[]);
@@ -643,7 +643,7 @@ fn event_lines_show_file_mtime_and_sort_by_it() {
     std::fs::write(root.join("mm_mid.txt"), b"mid v2\n").unwrap();
     let m4 = m1 + 480.0;
     set_mtime(&root, "mm_mid.txt", m4);
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
     let (code, out, e) = timeline(&root, &[]);
     assert_eq!(code, 0, "{e}");
@@ -664,11 +664,11 @@ fn delete_line_shows_tombstone_mtime() {
     let md = 1_735_612_800.0;
     std::fs::write(root.join("gone.txt"), b"gone\n").unwrap();
     set_mtime(&root, "gone.txt", md);
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     std::fs::remove_file(root.join("gone.txt")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &[]);
@@ -694,9 +694,9 @@ fn unresolvable_mtime_falls_back_to_event_ts() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     std::fs::write(root.join("seed.txt"), b"seed\n").unwrap();
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
-    let (code, _o, e) = cairn(&root, &["scan"]); // clean scan 2
+    let (code, _o, e) = spoor(&root, &["scan"]); // clean scan 2
     assert_eq!(code, 0, "{e}");
 
     let t = 1_735_689_600.0;
@@ -746,11 +746,11 @@ fn dir_collapse_line_uses_earliest_member_mtime() {
         std::fs::write(root.join(format!("d/{f}")), b"x\n").unwrap();
         set_mtime(&root, &format!("d/{f}"), m);
     }
-    let (code, _o, e) = cairn(&root, &["init", "."]);
+    let (code, _o, e) = spoor(&root, &["init", "."]);
     assert_eq!(code, 0, "{e}");
 
     std::fs::rename(root.join("d"), root.join("e")).unwrap();
-    let (code, _o, e) = cairn(&root, &["scan"]);
+    let (code, _o, e) = spoor(&root, &["scan"]);
     assert_eq!(code, 0, "{e}");
 
     let (code, out, e) = timeline(&root, &[]);

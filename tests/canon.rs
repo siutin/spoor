@@ -11,7 +11,7 @@ use common::*;
 /// Run a sqlite3 statement against the ledger (simulating pre-tag rows).
 fn sql(root: &Path, stmt: &str) {
     let out = std::process::Command::new("sqlite3")
-        .arg(root.join(".cairn/ledger.sqlite"))
+        .arg(root.join(".spoor/ledger.sqlite"))
         .arg(stmt)
         .output()
         .unwrap();
@@ -35,9 +35,9 @@ fn write_zip(path: &Path, members: &[(&str, &[u8])], method: zip::CompressionMet
     zw.finish().unwrap();
 }
 
-/// `cairn manifest` for the ledger's current tree, parsed.
+/// `spoor manifest` for the ledger's current tree, parsed.
 fn manifest_entries(root: &Path) -> serde_json::Value {
-    let (code, out, err) = cairn(root, &["manifest"]);
+    let (code, out, err) = spoor(root, &["manifest"]);
     assert_eq!(code, 0, "manifest failed: {err}");
     serde_json::from_str(&out).unwrap()
 }
@@ -132,7 +132,7 @@ fn edited_member_still_move_detectable() {
         &[("one.txt", b"hello"), ("two.bin", &blob)],
         zip::CompressionMethod::Deflated,
     );
-    let (_code, out, err) = cairn(tmp.path(), &["compare", "a", "b", "--format", "json"]);
+    let (_code, out, err) = spoor(tmp.path(), &["compare", "a", "b", "--format", "json"]);
     assert!(!out.is_empty(), "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let mv = v["entries"]
@@ -170,7 +170,7 @@ fn compare_repacked_zip_is_unchanged() {
     let mt = filetime::FileTime::from_unix_time(1_600_000_000, 0);
     filetime::set_file_times(a.join("pack.zip"), mt, mt).unwrap();
     filetime::set_file_times(b.join("pack.zip"), mt, mt).unwrap();
-    let (_code, out, err) = cairn(tmp.path(), &["compare", "a", "b", "--format", "json"]);
+    let (_code, out, err) = spoor(tmp.path(), &["compare", "a", "b", "--format", "json"]);
     assert!(!out.is_empty(), "{err}");
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let pack = v["entries"]
@@ -328,7 +328,7 @@ fn canonical_max_size_zero_disables() {
         zip::CompressionMethod::Stored,
     );
     std::fs::write(
-        f.path(".cairn/config.toml"),
+        f.path(".spoor/config.toml"),
         "canonical_max_size = 0\n",
     )
     .unwrap();
@@ -386,14 +386,14 @@ fn stamped_archive_with_zip_verifies() {
     assert_eq!(code, 0, "scan failed: {err}");
 
     let snap = f.path("snap.tar.zst");
-    let (code, _o, err) = cairn(&f.root(), &["stamp", snap.to_str().unwrap()]);
+    let (code, _o, err) = spoor(&f.root(), &["stamp", snap.to_str().unwrap()]);
     assert_eq!(code, 0, "stamp failed: {err}");
-    let (code, out, err) = cairn(&f.root(), &["verify", snap.to_str().unwrap()]);
+    let (code, out, err) = spoor(&f.root(), &["verify", snap.to_str().unwrap()]);
     assert_eq!(code, 0, "verify failed: {out} {err}");
 
     let snapz = f.path("snap.zip");
-    let (code, _o, err) = cairn(&f.root(), &["stamp", snapz.to_str().unwrap(), "--format", "zip"]);
+    let (code, _o, err) = spoor(&f.root(), &["stamp", snapz.to_str().unwrap(), "--format", "zip"]);
     assert_eq!(code, 0, "stamp zip failed: {err}");
-    let (code, out, err) = cairn(&f.root(), &["verify", snapz.to_str().unwrap()]);
+    let (code, out, err) = spoor(&f.root(), &["verify", snapz.to_str().unwrap()]);
     assert_eq!(code, 0, "verify zip failed: {out} {err}");
 }

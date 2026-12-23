@@ -1,5 +1,5 @@
 //! Write-ahead journal (spec 005): one JSON object per line under
-//! `.cairn/journal/<id>.jsonl`.
+//! `.spoor/journal/<id>.jsonl`.
 //!
 //! Discipline: for every op, the `intent` line is written AND fsynced
 //! before the mutation runs; the `done`/`skipped`/`failed` line is written

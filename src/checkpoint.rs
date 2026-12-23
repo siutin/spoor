@@ -1,7 +1,7 @@
 //! Scan checkpoints (spec 010).
 //!
 //! Every committed scan writes a compressed hash-only manifest to
-//! `.cairn/checkpoints/<scan-id>_<utc-ts>.manifest.json.zst` — a bare
+//! `.spoor/checkpoints/<scan-id>_<utc-ts>.manifest.json.zst` — a bare
 //! manifest (chunks included) that the existing manifest source adapter
 //! ingests unchanged. Checkpoints are history, not derived state:
 //! `--rebuild` keeps them, write failure warns but never fails the scan,
@@ -14,15 +14,15 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDateTime;
 
 use crate::error::{Error, Result};
-use crate::ledger::CAIRN_DIR;
+use crate::ledger::SPOOR_DIR;
 use crate::scan::TreeState;
 
 const SUFFIX: &str = ".manifest.json.zst";
 const ZSTD_LEVEL: i32 = 3;
 
-/// `<root>/.cairn/checkpoints/`
+/// `<root>/.spoor/checkpoints/`
 pub fn dir(root: &Path) -> PathBuf {
-    root.join(CAIRN_DIR).join("checkpoints")
+    root.join(SPOOR_DIR).join("checkpoints")
 }
 
 /// Filename `<scan-id>_<utc-timestamp>` (zero-padded id so lexical sort is
@@ -73,7 +73,7 @@ pub fn read_manifest(path: &Path) -> Result<crate::manifest::ParsedManifest> {
     crate::manifest::parse(&text)
 }
 
-/// One checkpoint file under `.cairn/checkpoints/`.
+/// One checkpoint file under `.spoor/checkpoints/`.
 pub struct CheckpointFile {
     pub scan_id: i64,
     /// Checkpoint time from the filename (UTC, second precision).
@@ -92,7 +92,7 @@ fn parse_name(name: &str) -> Option<(i64, NaiveDateTime)> {
     Some((scan_id, ts))
 }
 
-/// All checkpoints under `<root>/.cairn/checkpoints/`, oldest first.
+/// All checkpoints under `<root>/.spoor/checkpoints/`, oldest first.
 /// A missing checkpoints dir means none have been written yet.
 pub fn list(root: &Path) -> Result<Vec<CheckpointFile>> {
     let dir = dir(root);
@@ -130,7 +130,7 @@ pub fn resolve(root: &Path, arg: &str) -> Result<PathBuf> {
     let files = list(root)?;
     let none = || {
         Error::usage(format!(
-            "no checkpoints under {} (run `cairn scan` first)",
+            "no checkpoints under {} (run `spoor scan` first)",
             dir(root).display()
         ))
     };
@@ -191,7 +191,7 @@ pub fn resolve(root: &Path, arg: &str) -> Result<PathBuf> {
 /// Parse an ISO date/time prefix into an instant. Missing fields take
 /// their minimum (`2026-12-13` → `2026-12-13T00:00:00`). Pure digits are
 /// scan ids and never reach here; anything unparsable is a usage error.
-/// Shared with `cairn timeline --since/--until` (spec 012).
+/// Shared with `spoor timeline --since/--until` (spec 012).
 pub(crate) fn parse_iso_prefix(s: &str) -> Result<NaiveDateTime> {
     let bad = || {
         Error::usage(format!(
@@ -264,11 +264,11 @@ pub fn gc(root: &Path, cutoff: f64) -> Result<u64> {
     Ok(removed)
 }
 
-/// `cairn checkpoints [--json]` — scan id, timestamp, entry count, size.
+/// `spoor checkpoints [--json]` — scan id, timestamp, entry count, size.
 pub fn cmd_checkpoints(root: &Path, json: bool) -> Result<i32> {
-    if !root.join(CAIRN_DIR).is_dir() {
+    if !root.join(SPOOR_DIR).is_dir() {
         return Err(Error::usage(format!(
-            "not a cairn root: {} has no .cairn/ (run `cairn init`)",
+            "not a spoor root: {} has no .spoor/ (run `spoor init`)",
             root.display()
         )));
     }

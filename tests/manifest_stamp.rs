@@ -5,7 +5,7 @@ mod common;
 use common::*;
 
 fn manifest(root: &std::path::Path) -> serde_json::Value {
-    let (code, out, err) = cairn(root, &["manifest"]);
+    let (code, out, err) = spoor(root, &["manifest"]);
     assert_eq!(code, 0, "{err}");
     serde_json::from_str(&out).unwrap()
 }
@@ -15,7 +15,7 @@ fn manifest_schema_and_sorting() {
     let f = Fixture::build();
     f.init_quiet();
     let m = manifest(&f.root());
-    assert_eq!(m["format"], "cairn-manifest");
+    assert_eq!(m["format"], "spoor-manifest");
     assert_eq!(m["version"], 1);
     assert_eq!(m["hash_algo"], "blake3");
     assert_eq!(m["cdc"]["algo"], "fastcdc");
@@ -81,7 +81,7 @@ fn manifest_only_stamp_is_bare_json() {
     let f = Fixture::build();
     f.init_quiet();
     let out = f.path("snap.manifest.json");
-    let (code, _o, err) = cairn(
+    let (code, _o, err) = spoor(
         &f.root(),
         &[
             "stamp",
@@ -92,7 +92,7 @@ fn manifest_only_stamp_is_bare_json() {
     assert_eq!(code, 0, "{err}");
     let text = std::fs::read_to_string(&out).unwrap();
     let m: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(m["format"], "cairn-manifest");
+    assert_eq!(m["format"], "spoor-manifest");
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn double_stamp_identical_except_created_at() {
     let f = Fixture::build();
     f.init_quiet();
     for name in ["s1.tar.zst", "s2.tar.zst"] {
-        let (code, _o, err) = cairn(
+        let (code, _o, err) = spoor(
             &f.root(),
             &["stamp", f.path(name).to_str().unwrap()],
         );
@@ -150,7 +150,7 @@ fn double_stamp_identical_except_created_at() {
 fn stamp_first_member_is_manifest() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, _o, err) = cairn(&f.root(), &["stamp", f.path("s.tar.zst").to_str().unwrap()]);
+    let (code, _o, err) = spoor(&f.root(), &["stamp", f.path("s.tar.zst").to_str().unwrap()]);
     assert_eq!(code, 0, "{err}");
     let out = std::process::Command::new("zstd")
         .args(["-dc", f.path("s.tar.zst").to_str().unwrap()])
@@ -169,7 +169,7 @@ fn stamp_first_member_is_manifest() {
 fn stamp_zip_roundtrip_members() {
     let f = Fixture::build();
     f.init_quiet();
-    let (code, _o, err) = cairn(
+    let (code, _o, err) = spoor(
         &f.root(),
         &["stamp", f.path("s.zip").to_str().unwrap(), "--format", "zip"],
     );

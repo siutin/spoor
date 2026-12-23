@@ -1,4 +1,4 @@
-//! `cairn verify <source>` — rehash contents and check against a manifest
+//! `spoor verify <source>` — rehash contents and check against a manifest
 //! or ledger (specs 001/003).
 //!
 //! Per-entry verdicts: OK / HASH_MISMATCH / MISSING / EXTRA.
@@ -90,13 +90,13 @@ impl VerifyReport {
     }
 }
 
-/// `cairn verify <source>`
+/// `spoor verify <source>`
 pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
     match crate::source::resolve(root, source, true)? {
         SourceRef::Archive(path, kind) => {
             // No live-tree context for archive members — the tree's config
             // when one is nearby, else the default cap (spec 016).
-            let cap = crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))
+            let cap = crate::config::Config::load(&root.join(crate::ledger::SPOOR_DIR))
                 .unwrap_or_default()
                 .canonical_max_size;
             verify_archive(&path, kind, json, quiet, cap)
@@ -463,14 +463,15 @@ fn verify_zip(
 /// Records a `scans` row with trigger 'verify'.
 fn verify_live(dir: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
     let dir = dir.canonicalize()?;
-    let cairn_dir = dir.join(".cairn");
-    if !cairn_dir.join("ledger.sqlite").exists() {
+    crate::ledger::migrate_state_dir(&dir)?;
+    let state_dir = dir.join(".spoor");
+    if !state_dir.join("ledger.sqlite").exists() {
         return Err(Error::usage(format!(
-            "{} has no .cairn ledger to verify against (run `cairn init`)",
+            "{} has no .spoor ledger to verify against (run `spoor init`)",
             dir.display()
         )));
     }
-    let cfg = crate::config::Config::load(&cairn_dir)?;
+    let cfg = crate::config::Config::load(&state_dir)?;
     let ledger = crate::ledger::Ledger::open(&dir)?;
     let prev = ledger.load_entries()?;
     let scan_id = ledger.begin_scan("verify")?;
