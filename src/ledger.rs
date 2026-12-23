@@ -291,17 +291,21 @@ impl Ledger {
 
     /// Reconcile a fresh scan against the ledger, apply all entry updates and
     /// append the attributed events — in one transaction.
+    /// `similarity_threshold` is the config's moved_modified threshold, used
+    /// to corroborate hash-changed inode pairings (spec 013).
     /// Returns the changes (for reporting).
     pub fn apply_scan(
         &self,
         new: &TreeState,
         scan_id: i64,
         source: &str,
+        similarity_threshold: f64,
     ) -> Result<Vec<Change>> {
         let prev = self.load_entries()?;
         let watch = self.pending_watch_moves()?;
         let forced = crate::reconcile_scan::compose_watch_pairs(&watch, new);
-        let changes = crate::reconcile_scan::reconcile_watch(&prev, new, &forced);
+        let changes =
+            crate::reconcile_scan::reconcile_watch(&prev, new, &forced, similarity_threshold);
         let ts = now_f64();
         let tx = self.conn.unchecked_transaction()?;
 

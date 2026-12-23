@@ -425,7 +425,7 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     for w in &out.warnings {
         eprintln!("warning: {w}");
     }
-    let changes = ledger.apply_scan(&out.state, scan_id, "scan")?;
+    let changes = ledger.apply_scan(&out.state, scan_id, "scan", cfg.similarity_threshold)?;
     ledger.finish_scan(
         scan_id,
         out.state.count_files() as i64,
@@ -474,7 +474,7 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
             eprintln!("warning: {w}");
         }
     }
-    let changes = match ledger.apply_scan(&out.state, scan_id, "scan") {
+    let changes = match ledger.apply_scan(&out.state, scan_id, "scan", cfg.similarity_threshold) {
         Ok(c) => c,
         Err(e) => {
             let _ = ledger.finish_scan(scan_id, 0, 0, 0, "interrupted");
@@ -543,7 +543,12 @@ pub fn cmd_status(root: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i
     }
     let watch = ledger.pending_watch_moves()?;
     let forced = crate::reconcile_scan::compose_watch_pairs(&watch, &out.state);
-    let changes = crate::reconcile_scan::reconcile_watch(&prev, &out.state, &forced);
+    let changes = crate::reconcile_scan::reconcile_watch(
+        &prev,
+        &out.state,
+        &forced,
+        cfg.similarity_threshold,
+    );
     let summary = crate::reconcile_scan::summarize(&changes);
     if json {
         println!(

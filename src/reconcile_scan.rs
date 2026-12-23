@@ -308,12 +308,50 @@ pub fn compose_watch_pairs(events: &[(i64, String, String)], new: &TreeState) ->
     out
 }
 
+/// Verdict for an inode-matched candidate pair (spec 013).
+#[derive(Debug)]
+enum InodeVerdict {
+    /// The entry's identifying content is unchanged (same hash for
+    /// content-bearing types, same target for symlinks, n/a for dirs) —
+    /// a pure rename, where inode evidence legitimately disambiguates
+    /// identical-content copies.
+    Unchanged,
+    /// Hash changed but chunk overlap meets compare's MOVED_MODIFIED
+    /// standard — a move+edit. Carries the similarity score for the event
+    /// detail.
+    Corroborated(f64),
+}
+
+/// Inode-continuity gate (spec 013): (dev,inode) equality may corroborate
+/// a move but never convicts alone — ext4 recycles recently freed inodes
+/// (rsync delete+create, editors writing via rename), so a changed pair
+/// commits only when content overlap also reaches `similarity_threshold`
+/// (the same threshold compare uses for moved_modified). `None` rejects
+/// the pairing; the paths fall through to delete+create, the honest
+/// attribution. Changed symlinks can't be chunk-scored, so a retarget is
+/// rejected the same way.
+fn inode_verdict(src: &Entry, dst: &Entry, similarity_threshold: f64) -> Option<InodeVerdict> {
+    match src.etype {
+        EntryType::File | EntryType::Hardlink if src.hash != dst.hash => {
+            crate::pairing::corroborated_similarity(src, dst, similarity_threshold)
+                .map(InodeVerdict::Corroborated)
+        }
+        EntryType::Symlink if src.link_target != dst.link_target => None,
+        _ => Some(InodeVerdict::Unchanged),
+    }
+}
+
 /// Compute the attributed change list between previous ledger state and a
 /// fresh `TreeState`, with watcher-witnessed move pairings applied first:
 /// a watch event is exact, so its (from → to) pairing is taken before any
 /// inference and its `Change` is flagged with the watch event ids.
 /// Pure — no I/O.
-pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) -> Vec<Change> {
+pub fn reconcile_watch(
+    prev: &PrevState,
+    new: &TreeState,
+    forced: &[WatchMove],
+    similarity_threshold: f64,
+) -> Vec<Change> {
     let mut changes: Vec<Change> = Vec::new();
 
     // --- pass 1: same-path comparison ---
@@ -431,10 +469,13 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
 
     let mut used_src: HashSet<usize> = HashSet::new();
     let mut used_dst: HashSet<String> = HashSet::new();
-    let mut moves: Vec<(usize, &Entry, Vec<i64>)> = Vec::new(); // (src idx, dst, watch ids)
+    // (src idx, dst, watch ids, corroborating similarity — spec 013)
+    let mut moves: Vec<(usize, &Entry, Vec<i64>, Option<f64>)> = Vec::new();
 
     // Watcher-witnessed pairs first: exact by construction, so they take
     // precedence over every inference below (spec 002 attribution rule).
+    // Unlike inode continuity, a watch move is live-observed evidence, not
+    // post-hoc inference — no content corroboration is required (spec 013).
     for wm in forced {
         if used_dst.contains(&wm.to) || !appeared_set.contains(wm.to.as_str()) {
             continue;
@@ -447,14 +488,16 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
         }
         used_src.insert(si);
         used_dst.insert(wm.to.clone());
-        moves.push((si, &new.entries[wm.to.as_str()], wm.event_ids.clone()));
+        moves.push((si, &new.entries[wm.to.as_str()], wm.event_ids.clone(), None));
     }
 
-    // Inode-continuity pass — the strongest pairing signal, and scan-only
-    // evidence: (dev,inode) survives in the ledger but not in manifests or
-    // archives, so compare can never see it (specs 002/004 document when
-    // outputs may legitimately differ). Groups share the same mutual-best
-    // disambiguation as compare (crate::pairing).
+    // Inode-continuity pass — scan-only evidence: (dev,inode) survives in
+    // the ledger but not in manifests or archives, so compare can never
+    // see it (specs 002/004 document when outputs may legitimately
+    // differ). Inode equality corroborates, never convicts alone
+    // (spec 013): a hash-changed pair commits only when chunk overlap also
+    // meets compare's moved_modified threshold. Groups share the same
+    // mutual-best disambiguation as compare (crate::pairing).
     {
         let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
         for (i, s) in sources.iter().enumerate() {
@@ -501,12 +544,21 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
             for (be, te) in crate::pairing::mutual_best(&mut bs, &mut ts, |b, t| {
                 crate::pairing::pair_cost(b, t, true)
             }) {
+                // A rejected verdict leaves both sides free: they fall
+                // through to delete+create rather than a fabricated move.
+                let Some(verdict) = inode_verdict(be, te, similarity_threshold) else {
+                    continue;
+                };
                 let Some(si) = sources.iter().position(|s| std::ptr::eq(*s, be)) else {
                     continue;
                 };
                 used_src.insert(si);
                 used_dst.insert(te.path.clone());
-                moves.push((si, te, Vec::new()));
+                let similarity = match verdict {
+                    InodeVerdict::Corroborated(s) => Some(s),
+                    InodeVerdict::Unchanged => None,
+                };
+                moves.push((si, te, Vec::new(), similarity));
             }
         }
     }
@@ -557,7 +609,7 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
                 };
                 used_src.insert(si);
                 used_dst.insert(te.path.clone());
-                moves.push((si, te, Vec::new()));
+                moves.push((si, te, Vec::new(), None));
             }
         }
     }
@@ -567,7 +619,7 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
         (sources[a.0].path.as_str(), a.1.path.as_str())
             .cmp(&(sources[b.0].path.as_str(), b.1.path.as_str()))
     });
-    for (si, dst, watch_ids) in moves {
+    for (si, dst, watch_ids, similarity) in moves {
         let src = sources[si];
         let mut detail = json!({
             "inode": src.inode,
@@ -578,6 +630,11 @@ pub fn reconcile_watch(prev: &PrevState, new: &TreeState, forced: &[WatchMove]) 
         }
         if src.hash != dst.hash && src.etype.carries_content() {
             detail["hash_changed"] = json!(true);
+        }
+        if let Some(s) = similarity {
+            // Inode-corroborated move+edit (spec 013): record the score
+            // that justified the pairing.
+            detail["similarity"] = json!(s);
         }
         changes.push(Change {
             kind: ChangeKind::Move,
@@ -689,7 +746,7 @@ mod tests {
     fn rename_is_move_not_create_delete() {
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
         assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
@@ -701,7 +758,7 @@ mod tests {
         // Different inode recorded (hint lost) but same content, 1:1 group.
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![file_entry("b.txt", "h1", 99)]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
     }
@@ -714,7 +771,7 @@ mod tests {
             file_entry("b.txt", "h1", 7),
             file_entry("c.txt", "h1", 8),
         ]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         let kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
         assert!(kinds.contains(&ChangeKind::Delete));
         assert_eq!(
@@ -729,7 +786,7 @@ mod tests {
         ne.size = Some(20);
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![ne]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Modify);
     }
@@ -740,7 +797,7 @@ mod tests {
         ne.mode = 0o755;
         let p = prev(vec![file_entry("a.txt", "h1", 42)]);
         let n = new_state(vec![ne]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Meta);
     }
@@ -755,7 +812,7 @@ mod tests {
                 .collect(),
         };
         let n = new_state(vec![file_entry("b.txt", "h1", 42)]);
-        let changes = reconcile_watch(&p, &n, &[]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].kind, ChangeKind::Move);
         assert_eq!(changes[0].old_path.as_deref(), Some("a.txt"));
@@ -775,7 +832,7 @@ mod tests {
             to: "b.txt".into(),
             event_ids: vec![5],
         };
-        let changes = reconcile_watch(&p, &n, &[wm]);
+        let changes = reconcile_watch(&p, &n, &[wm], 0.5);
         let mv = changes
             .iter()
             .find(|c| c.kind == ChangeKind::Move)
@@ -820,5 +877,201 @@ mod tests {
         let ab = pairs.iter().find(|p| p.from == "a.txt").unwrap();
         assert_eq!(ab.to, "b.txt");
         assert_eq!(ab.event_ids, vec![1]);
+    }
+
+    fn chunked_entry(path: &str, hash: &str, ino: u64, size: u64, chunks: &[(&str, u64)]) -> Entry {
+        let mut e = file_entry(path, hash, ino);
+        e.size = Some(size);
+        e.chunks = Some(
+            chunks
+                .iter()
+                .map(|(h, l)| crate::hash::Chunk {
+                    hash: h.to_string(),
+                    len: *l,
+                })
+                .collect(),
+        );
+        e
+    }
+
+    // Spec 013: inode corroborates, never convicts alone — the example-vault
+    // failure shape (rsync delete+create recycling an ext4 inode).
+    #[test]
+    fn inode_verdict_rejects_uncorroborated_reuse() {
+        let src = chunked_entry(
+            "a.html",
+            "h1",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c3", 400)],
+        );
+        // Zero overlap — no shared chunks at all.
+        let dst = chunked_entry(
+            "b.md",
+            "h2",
+            42,
+            1200,
+            &[("c7", 400), ("c8", 400), ("c9", 400)],
+        );
+        assert!(inode_verdict(&src, &dst, 0.5).is_none());
+        // Unscorable — no chunk data on the new side.
+        let dst_nochunks = file_entry("b.md", "h2", 42);
+        assert!(inode_verdict(&src, &dst_nochunks, 0.5).is_none());
+        // Overlap alone isn't enough: 0.6 ≥ 0.5 but the size ratio (120k
+        // of 200k) fails compare's size_compat candidate filter.
+        let big = chunked_entry(
+            "a.bin",
+            "h1",
+            42,
+            200000,
+            &[
+                ("c1", 40000),
+                ("c2", 40000),
+                ("c3", 40000),
+                ("c4", 40000),
+                ("c5", 40000),
+            ],
+        );
+        let grown = chunked_entry(
+            "b.bin",
+            "h2",
+            42,
+            120000,
+            &[("c1", 40000), ("c2", 40000), ("c3", 40000)],
+        );
+        assert!(inode_verdict(&big, &grown, 0.5).is_none());
+    }
+
+    #[test]
+    fn inode_verdict_accepts_rename_and_corroborated_edit() {
+        let src = chunked_entry(
+            "a.txt",
+            "h1",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c3", 400)],
+        );
+        let renamed = chunked_entry(
+            "b.txt",
+            "h1",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c3", 400)],
+        );
+        assert!(matches!(
+            inode_verdict(&src, &renamed, 0.5),
+            Some(InodeVerdict::Unchanged)
+        ));
+        // 800/1200 shared → 2/3 ≥ 0.5.
+        let edited = chunked_entry(
+            "b.txt",
+            "h2",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c9", 400)],
+        );
+        match inode_verdict(&src, &edited, 0.5) {
+            Some(InodeVerdict::Corroborated(s)) => assert!((s - 2.0 / 3.0).abs() < 1e-9),
+            v => panic!("expected corroborated, got {v:?}"),
+        }
+    }
+
+    #[test]
+    fn inode_verdict_rejects_retargeted_symlink() {
+        let mut src = file_entry("a", "h", 42);
+        src.etype = EntryType::Symlink;
+        src.hash = None;
+        src.link_target = Some("x".into());
+        let mut dst = src.clone();
+        dst.path = "b".into();
+        dst.link_target = Some("y".into());
+        assert!(inode_verdict(&src, &dst, 0.5).is_none());
+        dst.link_target = Some("x".into());
+        assert!(matches!(
+            inode_verdict(&src, &dst, 0.5),
+            Some(InodeVerdict::Unchanged)
+        ));
+    }
+
+    #[test]
+    fn reused_inode_unrelated_content_is_delete_create_not_move() {
+        // Same (dev,inode), different hash, disjoint chunks → the inode
+        // match is recycled, not continuity.
+        let p = prev(vec![chunked_entry(
+            "page.html",
+            "h1",
+            42,
+            116651,
+            &[("c1", 40000), ("c2", 40000), ("c3", 36651)],
+        )]);
+        let n = new_state(vec![chunked_entry(
+            "notes.md",
+            "h2",
+            42,
+            7968,
+            &[("c7", 4000), ("c8", 3968)],
+        )]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
+        let kinds: Vec<_> = changes.iter().map(|c| c.kind).collect();
+        assert!(!kinds.contains(&ChangeKind::Move), "{changes:?}");
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Delete && c.path == "page.html"));
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Create && c.path == "notes.md"));
+    }
+
+    #[test]
+    fn inode_move_edit_records_similarity() {
+        let p = prev(vec![chunked_entry(
+            "a.txt",
+            "h1",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c3", 400)],
+        )]);
+        let n = new_state(vec![chunked_entry(
+            "b.txt",
+            "h2",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c9", 400)],
+        )]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
+        let mv = changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Move)
+            .expect("corroborated move");
+        assert_eq!(mv.old_path.as_deref(), Some("a.txt"));
+        assert_eq!(mv.path, "b.txt");
+        assert_eq!(mv.detail["hash_changed"], json!(true));
+        let s = mv.detail["similarity"].as_f64().expect("similarity");
+        assert!((s - 2.0 / 3.0).abs() < 1e-9);
+        // Move+edit still records the modification too.
+        assert!(changes.iter().any(|c| c.kind == ChangeKind::Modify));
+    }
+
+    #[test]
+    fn inode_disambiguates_identical_copies() {
+        // Hash unchanged: inode evidence picks which of several
+        // identical-content copies is the move (the legitimate use spec 013
+        // preserves). b.txt shares a.txt's inode; c.txt is a fresh copy.
+        let p = prev(vec![file_entry("a.txt", "h1", 42)]);
+        let n = new_state(vec![
+            file_entry("b.txt", "h1", 42),
+            file_entry("c.txt", "h1", 7),
+        ]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
+        let mv = changes
+            .iter()
+            .find(|c| c.kind == ChangeKind::Move)
+            .expect("inode-paired move");
+        assert_eq!(mv.old_path.as_deref(), Some("a.txt"));
+        assert_eq!(mv.path, "b.txt");
+        assert!(mv.detail.get("similarity").is_none());
+        assert!(changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::Create && c.path == "c.txt"));
     }
 }
