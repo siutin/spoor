@@ -64,6 +64,21 @@ pub fn pair_cost(b: &Entry, t: &Entry, allow_inode_match: bool) -> (bool, usize)
 /// Scan's inode-continuity pass uses this to gate hash-changed inode
 /// matches (spec 013): inode evidence corroborates, never convicts alone.
 pub(crate) fn corroborated_similarity(b: &Entry, t: &Entry, threshold: f64) -> Option<f64> {
+    let (Some(b_size), Some(t_size)) = (b.size, t.size) else {
+        return None;
+    };
+    if !size_compatible(b_size, t_size) {
+        return None;
+    }
+    overlap_score(b, t).filter(|s| *s >= threshold)
+}
+
+/// Raw chunk-overlap score when both sides are scorable: content-bearing
+/// entries with sizes and non-empty chunk maps. `None` when unscorable.
+/// Applies no size or threshold gate — callers wanting the moved_modified
+/// verdict use `corroborated_similarity`; `cairn timeline` uses this to
+/// report the recomputed score of a recorded move (spec 014).
+pub(crate) fn overlap_score(b: &Entry, t: &Entry) -> Option<f64> {
     let (Some(b_chunks), Some(b_size)) = (&b.chunks, b.size) else {
         return None;
     };
@@ -74,12 +89,15 @@ pub(crate) fn corroborated_similarity(b: &Entry, t: &Entry, threshold: f64) -> O
         || !t.etype.carries_content()
         || b_chunks.is_empty()
         || t_chunks.is_empty()
-        || !size_compatible(b_size, t_size)
     {
         return None;
     }
-    let s = similarity(&chunk_hist(b_chunks), b_size, &chunk_hist(t_chunks), t_size);
-    (s >= threshold).then_some(s)
+    Some(similarity(
+        &chunk_hist(b_chunks),
+        b_size,
+        &chunk_hist(t_chunks),
+        t_size,
+    ))
 }
 
 /// Small-file escape hatch for `size_compatible`: within this absolute

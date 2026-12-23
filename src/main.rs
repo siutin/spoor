@@ -89,6 +89,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             no_collapse,
             all,
             show_empty,
+            no_corroborate,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             timeline::cmd_timeline(
@@ -102,6 +103,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                     no_collapse: *no_collapse,
                     all: *all,
                     show_empty: *show_empty,
+                    no_corroborate: *no_corroborate,
                     json: cli.json,
                 },
             )
