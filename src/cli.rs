@@ -99,6 +99,10 @@ pub enum Commands {
         /// Print a `no changes` line for scans with no events.
         #[arg(long)]
         show_empty: bool,
+        /// Don't corroborate hash-changed moves against checkpoint chunk
+        /// data — show the recorded events raw (spec 014).
+        #[arg(long)]
+        no_corroborate: bool,
     },
 
     /// List scan checkpoints (scan id, timestamp, entry count, size on disk).

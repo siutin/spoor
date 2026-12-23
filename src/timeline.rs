@@ -7,12 +7,14 @@
 //! data source — this works on any ledger, checkpoints or not.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::ledger::{EventRow, Ledger, ScanRow};
+use crate::ledger::{CAIRN_DIR, EventRow, Ledger, ScanRow};
+use crate::manifest::ParsedManifest;
 
 /// CLI options for `cmd_timeline` (global `--json` bundled).
 pub struct TimelineOpts {
@@ -24,6 +26,7 @@ pub struct TimelineOpts {
     pub no_collapse: bool,
     pub all: bool,
     pub show_empty: bool,
+    pub no_corroborate: bool,
     pub json: bool,
 }
 
@@ -41,6 +44,7 @@ const COLLAPSE_MIN: u64 = 3;
 ///
 /// Always exit 0 — a read-only view.
 pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
+    let cfg = Config::load(&root.join(CAIRN_DIR))?;
     let ledger = Ledger::open(root)?;
     let scans = ledger.query_scans()?;
     let lo = resolve_bound(&scans, opts.since.as_deref(), "--since")?;
@@ -68,6 +72,10 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
     // Windows: in-range scans in order. The ledger's first scan is the
     // init baseline — its all-create event list is condensed to one line.
     let baseline_id = scans.first().map(|s| s.id);
+    // Spec-014 corroboration state, built lazily — a run with no
+    // hash-changed scan moves never touches the checkpoint files.
+    let mut ckpt_index: Option<BTreeMap<i64, PathBuf>> = None;
+    let mut ckpt_cache: HashMap<i64, Option<ParsedManifest>> = HashMap::new();
     let mut windows: Vec<Window> = Vec::new();
     for s in &scans {
         if lo.is_some_and(|lo| s.id < lo) || hi.is_some_and(|hi| s.id > hi) {
@@ -81,12 +89,48 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
         if !baseline && events.is_empty() && !opts.show_empty {
             continue;
         }
+        // Corroborate hash-changed move attributions against the
+        // before/after checkpoints (spec 014) — read-only; the recorded
+        // events themselves are never touched.
+        let display = if opts.no_corroborate || baseline {
+            events.iter().map(DisplayEv::raw).collect()
+        } else {
+            let prev_scan = scans.iter().rev().find(|x| x.id < s.id).map(|x| x.id);
+            let mut display = Vec::with_capacity(events.len());
+            for e in &events {
+                if !needs_corroboration(e) {
+                    display.push(DisplayEv::raw(e));
+                    continue;
+                }
+                // Build the checkpoint index on first actual need — doing
+                // it unconditionally would poison ckpt_index with an
+                // empty map for windows that have nothing to corroborate.
+                let index = match &ckpt_index {
+                    Some(i) => i,
+                    None => ckpt_index.insert(checkpoint_index(root)?),
+                };
+                let verdict = match prev_scan {
+                    Some(pid) => corroborate_move(
+                        index,
+                        &mut ckpt_cache,
+                        pid,
+                        s.id,
+                        e.old_path.as_deref().unwrap_or(""),
+                        &e.path,
+                        cfg.similarity_threshold,
+                    ),
+                    None => Corr::Unavailable,
+                };
+                display.extend(corroborated_events(e, verdict));
+            }
+            display
+        };
         windows.push(Window {
             scan_id: s.id,
             ts: s.ts,
             entries: s.entries,
             baseline,
-            events,
+            display,
         });
     }
 
@@ -103,7 +147,202 @@ struct Window {
     ts: f64,
     entries: i64,
     baseline: bool,
-    events: Vec<EventRow>,
+    display: Vec<DisplayEv>,
+}
+
+/// One rendered event (spec 014). Usually a verbatim copy of the recorded
+/// row; an uncorroborated move is emitted as its honest delete+create
+/// pair, so `kind`/`old_path` may differ from what the ledger holds.
+struct DisplayEv {
+    kind: String,
+    path: String,
+    old_path: Option<String>,
+    hash: Option<String>,
+    source: String,
+    /// Parenthesized suffix on the human line ("sim 0.78",
+    /// "uncorroborated", "move attribution uncorroborated").
+    suffix: Option<String>,
+    /// JSON "note" field, where spec 014 requires it.
+    note: Option<String>,
+    /// JSON "corroboration" object — present exactly when the
+    /// corroboration pass ran on the source move event.
+    corroboration: Option<Value>,
+}
+
+impl DisplayEv {
+    fn raw(e: &EventRow) -> Self {
+        DisplayEv {
+            kind: e.kind.clone(),
+            path: e.path.clone(),
+            old_path: e.old_path.clone(),
+            hash: e.hash.clone(),
+            source: e.source.clone(),
+            suffix: None,
+            note: None,
+            corroboration: None,
+        }
+    }
+}
+
+/// Display-time verdict for a hash-changed move (spec 014).
+enum Corr {
+    /// Chunk overlap meets the moved_modified threshold — a real move+edit.
+    Corroborated(f64),
+    /// Below threshold (incl. zero overlap) — an inode-reuse false
+    /// positive; renders as DELETE + CREATE. Carries the recomputed score
+    /// when it was computable.
+    Uncorroborated(Option<f64>),
+    /// The before-checkpoint exists but doesn't contain the source path —
+    /// the source was already gone before the window opened, so the move
+    /// was impossible (spec 014a: positive evidence, e.g. a lingering
+    /// tombstone paired via inode reuse). Renders as DELETE + CREATE.
+    Impossible,
+    /// Checkpoint evidence missing — render the raw move, flagged.
+    Unavailable,
+}
+
+/// A `move` event that must be corroborated at display time: detail has
+/// `hash_changed: true` and no watch evidence — a watch move is direct
+/// observation, not inference (spec 014 verdict matrix).
+fn needs_corroboration(e: &EventRow) -> bool {
+    if e.kind != "move" || e.source == "watch" {
+        return false;
+    }
+    let Some(d) = &e.detail else {
+        return false;
+    };
+    let Ok(d) = serde_json::from_str::<Value>(d) else {
+        return false;
+    };
+    if d["attribution"].as_str() == Some("watch") {
+        return false;
+    }
+    d["hash_changed"].as_bool() == Some(true)
+}
+
+/// scan_id → checkpoint path (newest file wins on a duplicated id).
+fn checkpoint_index(root: &Path) -> Result<BTreeMap<i64, PathBuf>> {
+    Ok(crate::checkpoint::list(root)?
+        .into_iter()
+        .map(|f| (f.scan_id, f.path))
+        .collect())
+}
+
+/// Load (and cache) a scan's checkpoint manifest. False when the file is
+/// absent or unreadable — missing evidence, not an error (spec 014).
+fn load_checkpoint(
+    index: &BTreeMap<i64, PathBuf>,
+    cache: &mut HashMap<i64, Option<ParsedManifest>>,
+    scan_id: i64,
+) -> bool {
+    cache
+        .entry(scan_id)
+        .or_insert_with(|| {
+            index
+                .get(&scan_id)
+                .and_then(|p| crate::checkpoint::read_manifest(p).ok())
+        })
+        .is_some()
+}
+
+/// Recompute a recorded hash-changed move's chunk overlap: the `from`
+/// path's chunks in the checkpoint before the move's scan vs the `to`
+/// path's chunks in that scan's checkpoint, at compare's moved_modified
+/// standard (spec 014 — pure reads, nothing is written). Impossibility
+/// (spec 014a) is checked before similarity: an existing before-checkpoint
+/// that lacks the source path proves the move could not have happened in
+/// this window; `(uncorroborated)` is only for a missing before-checkpoint.
+fn corroborate_move(
+    index: &BTreeMap<i64, PathBuf>,
+    cache: &mut HashMap<i64, Option<ParsedManifest>>,
+    prev_scan: i64,
+    cur_scan: i64,
+    from: &str,
+    to: &str,
+    threshold: f64,
+) -> Corr {
+    if !load_checkpoint(index, cache, prev_scan) {
+        return Corr::Unavailable;
+    }
+    let find = |m: &ParsedManifest, p: &str| {
+        m.entries
+            .iter()
+            .find(|e| e.path == p)
+            .and_then(|e| e.to_entry())
+    };
+    let before = cache[&prev_scan].as_ref().unwrap();
+    let Some(b) = find(before, from) else {
+        return Corr::Impossible;
+    };
+    if !load_checkpoint(index, cache, cur_scan) {
+        return Corr::Unavailable;
+    }
+    let after = cache[&cur_scan].as_ref().unwrap();
+    let Some(t) = find(after, to) else {
+        return Corr::Unavailable;
+    };
+    match crate::pairing::corroborated_similarity(&b, &t, threshold) {
+        Some(s) => Corr::Corroborated(s),
+        None => Corr::Uncorroborated(crate::pairing::overlap_score(&b, &t)),
+    }
+}
+
+/// The honest rendering for a move that didn't happen: DELETE of the old
+/// path + CREATE of the new, each carrying `note` (specs 014/014a).
+fn delete_create_pair(e: &EventRow, corr: Value, note: &str) -> Vec<DisplayEv> {
+    vec![
+        DisplayEv {
+            kind: "delete".into(),
+            path: e.old_path.clone().unwrap_or_default(),
+            old_path: None,
+            hash: None,
+            source: e.source.clone(),
+            suffix: Some(note.to_string()),
+            note: Some(note.to_string()),
+            corroboration: Some(corr.clone()),
+        },
+        DisplayEv {
+            kind: "create".into(),
+            path: e.path.clone(),
+            old_path: None,
+            hash: e.hash.clone(),
+            source: e.source.clone(),
+            suffix: Some(note.to_string()),
+            note: Some(note.to_string()),
+            corroboration: Some(corr),
+        },
+    ]
+}
+
+/// Map a corroboration verdict to rendered events (specs 014/014a):
+/// corroborated stays a MOVE with the score; unavailable stays a MOVE
+/// flagged `(uncorroborated)`; uncorroborated and impossible become
+/// DELETE + CREATE, each tagged with the case's note.
+fn corroborated_events(e: &EventRow, verdict: Corr) -> Vec<DisplayEv> {
+    match verdict {
+        Corr::Corroborated(s) => {
+            let mut d = DisplayEv::raw(e);
+            d.suffix = Some(format!("sim {s:.2}"));
+            d.corroboration = Some(json!({"similarity": s, "verdict": "corroborated"}));
+            vec![d]
+        }
+        Corr::Unavailable => {
+            let mut d = DisplayEv::raw(e);
+            d.suffix = Some("uncorroborated".into());
+            d.corroboration = Some(json!({"similarity": null, "verdict": "unavailable"}));
+            vec![d]
+        }
+        Corr::Uncorroborated(s) => delete_create_pair(
+            e,
+            json!({"similarity": s, "verdict": "uncorroborated"}),
+            "move attribution uncorroborated",
+        ),
+        Corr::Impossible => delete_create_pair(
+            e,
+            json!({"similarity": null, "verdict": "impossible"}),
+            "move impossible: source absent before window",
+        ),
+    }
 }
 
 /// `--since`/`--until`: a scan id, or an ISO prefix resolved to the scan
@@ -219,7 +458,7 @@ fn net_events(events: Vec<EventRow>) -> Vec<EventRow> {
 /// grouping is compare's own rule via `collapse_dir_moves`: candidate
 /// dirs are every ancestor of a moved `from`, outermost first, so a
 /// coherent subtree relocation reports as its renamed dir pair.
-fn event_lines(events: &[EventRow], no_collapse: bool) -> Vec<String> {
+fn event_lines(events: &[DisplayEv], no_collapse: bool) -> Vec<String> {
     let mut collapsed_members: HashSet<usize> = HashSet::new();
     let mut group_at: BTreeMap<usize, (String, String, u64)> = BTreeMap::new();
     if !no_collapse {
@@ -278,15 +517,19 @@ fn event_lines(events: &[EventRow], no_collapse: bool) -> Vec<String> {
             continue;
         }
         let kind = e.kind.to_uppercase();
-        match e.old_path.as_deref() {
-            Some(old) => lines.push(format!("  {kind:<7}{old} → {}", e.path)),
-            None => lines.push(format!("  {kind:<7}{}", e.path)),
+        let mut line = match e.old_path.as_deref() {
+            Some(old) => format!("  {kind:<7}{old} → {}", e.path),
+            None => format!("  {kind:<7}{}", e.path),
+        };
+        if let Some(sfx) = &e.suffix {
+            line.push_str(&format!("  ({sfx})"));
         }
+        lines.push(line);
     }
     lines
 }
 
-fn counts(events: &[EventRow]) -> BTreeMap<&'static str, usize> {
+fn counts(events: &[DisplayEv]) -> BTreeMap<&'static str, usize> {
     let mut c = BTreeMap::new();
     for e in events {
         let key = match e.kind.as_str() {
@@ -349,12 +592,12 @@ fn print_human(windows: &[Window], opts: &TimelineOpts) {
             );
             continue;
         }
-        let c = counts(&w.events);
+        let c = counts(&w.display);
         println!("scan {} · {} · {}", w.scan_id, iso(w.ts), summary_text(&c));
-        if w.events.is_empty() {
+        if w.display.is_empty() {
             continue;
         }
-        let mut lines = event_lines(&w.events, opts.no_collapse);
+        let mut lines = event_lines(&w.display, opts.no_collapse);
         let more = lines.len().saturating_sub(EVENT_LINE_CAP);
         if !opts.all && more > 0 {
             lines.truncate(EVENT_LINE_CAP);
@@ -372,7 +615,7 @@ fn print_json(windows: &[Window]) -> Result<()> {
     let arr: Vec<Value> = windows
         .iter()
         .map(|w| {
-            let c = counts(&w.events);
+            let c = counts(&w.display);
             let mut counts_obj = serde_json::Map::new();
             for k in [
                 "created", "deleted", "moved", "modified", "meta", "relinked", "retyped",
@@ -383,13 +626,22 @@ fn print_json(windows: &[Window]) -> Result<()> {
                 "scan_id": w.scan_id,
                 "ts": iso(w.ts),
                 "counts": counts_obj,
-                "events": w.events.iter().map(|e| json!({
-                    "kind": e.kind,
-                    "path": e.path,
-                    "old_path": e.old_path,
-                    "hash": e.hash,
-                    "source": e.source,
-                })).collect::<Vec<_>>(),
+                "events": w.display.iter().map(|e| {
+                    let mut o = json!({
+                        "kind": e.kind,
+                        "path": e.path,
+                        "old_path": e.old_path,
+                        "hash": e.hash,
+                        "source": e.source,
+                    });
+                    if let Some(n) = &e.note {
+                        o["note"] = json!(n);
+                    }
+                    if let Some(c) = &e.corroboration {
+                        o["corroboration"] = c.clone();
+                    }
+                    o
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();

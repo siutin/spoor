@@ -281,3 +281,279 @@ fn works_without_checkpoints() {
 // tests/compare.rs golden_table_report / golden_markdown_report /
 // json_schema_snapshot must pass unchanged after the shared
 // collapse_dir_moves refactor (run as part of `cargo test`).
+
+// ---------- spec 014: display-time corroboration of hash-changed moves ----------
+
+/// Init a tree holding `path` (multi-chunk content), then replace it with
+/// `new` content at `new_path`, scan, and rewrite scan 2's recorded
+/// delete+create into the pre-013 shape: a single hash_changed move event.
+fn uncorroborated_move_fixture(root: &Path, path: &str, old: &[u8], new_path: &str, new: &[u8]) {
+    std::fs::write(root.join(path), old).unwrap();
+    let (code, _o, e) = cairn(root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+    std::fs::remove_file(root.join(path)).unwrap();
+    std::fs::write(root.join(new_path), new).unwrap();
+    let (code, _o, e) = cairn(root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    // A pre-013 ledger recorded an inode-only move here; reproduce that
+    // history (events are append-only, so timeline must correct at
+    // display time).
+    sql(
+        root,
+        "DELETE FROM events WHERE scan_id=2 AND kind IN ('delete','create')",
+    );
+    sql(
+        root,
+        &format!(
+            "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
+             VALUES (2, strftime('%s','now'), 'move', '{new_path}', '{path}', NULL,
+                     '{{\"inode\":42,\"path_distance\":1,\"hash_changed\":true}}', 'scan')"
+        ),
+    );
+}
+
+/// Multi-chunk deterministic content (~50 KiB → several CDC chunks).
+fn blob(seed: u32, n: usize) -> Vec<u8> {
+    (0..n as u32).map(|i| ((i + seed) % 251) as u8).collect()
+}
+
+/// Spec 014 test 1: zero-overlap hash_changed move → DELETE+CREATE with
+/// the uncorroborated note; counted as deleted/created, not moved.
+#[test]
+fn uncorroborated_move_renders_as_delete_create() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    uncorroborated_move_fixture(
+        &root,
+        "page.html",
+        &blob(0, 116_651),
+        "notes.md",
+        &blob(7_968, 7_968),
+    );
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    assert!(!out.contains("MOVE"), "{out}");
+    assert!(
+        out.contains("DELETE page.html  (move attribution uncorroborated)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("CREATE notes.md  (move attribution uncorroborated)"),
+        "{out}"
+    );
+    assert!(out.contains("+1 created, 1 deleted"), "{out}");
+
+    // JSON: delete+create pair carries corroboration + note; counts agree.
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let w2 = &w[1];
+    assert_eq!(w2["counts"]["moved"], 0, "{w2}");
+    assert_eq!(w2["counts"]["deleted"], 1, "{w2}");
+    assert_eq!(w2["counts"]["created"], 1, "{w2}");
+    let evs = w2["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert_eq!(evs[0]["kind"], "delete");
+    assert_eq!(evs[0]["path"], "page.html");
+    assert_eq!(evs[1]["kind"], "create");
+    assert_eq!(evs[1]["path"], "notes.md");
+    for ev in evs {
+        assert_eq!(ev["corroboration"]["verdict"], "uncorroborated", "{ev}");
+        assert_eq!(ev["note"], "move attribution uncorroborated", "{ev}");
+    }
+}
+
+/// Spec 014 test 2: hash_changed move with chunk overlap at/above the
+/// moved_modified threshold stays a MOVE and shows the recomputed score.
+#[test]
+fn corroborated_move_stays_move_with_score() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    // Same size, tail 10% rewritten → most chunks shared, similarity ~0.9.
+    let b = blob(0, 50_000);
+    let mut c = b.clone();
+    for (i, byte) in c.iter_mut().enumerate().skip(45_000) {
+        *byte = (i % 97) as u8;
+    }
+    uncorroborated_move_fixture(&root, "a.bin", &b, "b.bin", &c);
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    assert!(out.contains("MOVE   a.bin → b.bin  (sim "), "{out}");
+    assert!(out.contains("1 moved"), "{out}");
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    let mv = evs.iter().find(|e| e["kind"] == "move").expect("{evs:?}");
+    assert_eq!(mv["corroboration"]["verdict"], "corroborated", "{mv}");
+    let s = mv["corroboration"]["similarity"].as_f64().unwrap();
+    assert!(s >= 0.5, "{s}");
+}
+
+/// Spec 014 test 3: missing checkpoint evidence → raw move plus
+/// `(uncorroborated)`; never silently exonerated or convicted.
+#[test]
+fn missing_checkpoint_flags_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    uncorroborated_move_fixture(
+        &root,
+        "page.html",
+        &blob(0, 116_651),
+        "notes.md",
+        &blob(7_968, 7_968),
+    );
+    std::fs::remove_dir_all(root.join(".cairn/checkpoints")).unwrap();
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    assert!(
+        out.contains("MOVE   page.html → notes.md  (uncorroborated)"),
+        "{out}"
+    );
+    assert!(out.contains("1 moved"), "{out}");
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    let mv = evs.iter().find(|e| e["kind"] == "move").expect("{evs:?}");
+    assert_eq!(mv["corroboration"]["verdict"], "unavailable", "{mv}");
+}
+
+/// Spec 014 test 4: a hash-unchanged move needs no corroboration — shown
+/// with no score, and no checkpoint reads required at all.
+#[test]
+fn hash_unchanged_move_needs_no_corroboration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), b"same\n").unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+    std::fs::rename(root.join("a.txt"), root.join("b.txt")).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    // Prove no checkpoint reads happen: remove them entirely.
+    std::fs::remove_dir_all(root.join(".cairn/checkpoints")).unwrap();
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    assert!(out.contains("MOVE   a.txt → b.txt"), "{out}");
+    assert!(!out.contains("(sim"), "{out}");
+    assert!(!out.contains("uncorroborated"), "{out}");
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    assert!(
+        evs.iter().all(|e| e.get("corroboration").is_none()),
+        "{evs:?}"
+    );
+}
+
+/// Spec 014 test 5: --no-corroborate shows the recorded events raw.
+#[test]
+fn no_corroborate_shows_raw_events() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    uncorroborated_move_fixture(
+        &root,
+        "page.html",
+        &blob(0, 116_651),
+        "notes.md",
+        &blob(7_968, 7_968),
+    );
+
+    let (code, out, e) = timeline(&root, &["--no-corroborate"]);
+    assert_eq!(code, 0, "{e}");
+    assert!(out.contains("MOVE   page.html → notes.md"), "{out}");
+    assert!(!out.contains("uncorroborated"), "{out}");
+    assert!(!out.contains("(sim"), "{out}");
+    assert!(out.contains("1 moved"), "{out}");
+
+    let (code, out, e) = timeline(&root, &["--json", "--no-corroborate"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let evs = w[1]["events"].as_array().unwrap();
+    assert!(
+        evs.iter().all(|e| e.get("corroboration").is_none()),
+        "{evs:?}"
+    );
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0]["kind"], "move");
+}
+
+/// Spec 014a: the before-checkpoint exists but doesn't contain the move's
+/// source — positive evidence the move was impossible, not missing
+/// evidence. Mirrors production: source created in scan 1, legitimately
+/// deleted in scan 2 (so checkpoint 2 lacks it), then a pre-fix scan 3
+/// paired a new file against its lingering tombstone via inode reuse.
+/// Renders DELETE+CREATE with the impossibility note; the similar-looking
+/// missing-checkpoint case still yields `(uncorroborated)` — see
+/// `missing_checkpoint_flags_unavailable`.
+#[test]
+fn impossible_move_renders_as_delete_create_with_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("page.html"), blob(0, 116_651)).unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 2: the source is legitimately deleted — checkpoint 2 exists
+    // and proves 'page.html' was gone before scan 3's window opened.
+    std::fs::remove_file(root.join("page.html")).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 3: a new file lands on the recycled inode; inject the pre-013
+    // move event a recycled-inode pairing would have recorded.
+    std::fs::write(root.join("notes.md"), blob(7_968, 7_968)).unwrap();
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    sql(
+        &root,
+        "DELETE FROM events WHERE scan_id=3 AND kind='create'",
+    );
+    sql(
+        &root,
+        "INSERT INTO events(scan_id,ts,kind,path,old_path,hash,detail,source)
+         VALUES (3, strftime('%s','now'), 'move', 'notes.md', 'page.html', NULL,
+                 '{\"inode\":42,\"path_distance\":1,\"hash_changed\":true}', 'scan')",
+    );
+
+    let (code, out, e) = timeline(&root, &[]);
+    assert_eq!(code, 0, "{e}");
+    // Scan 3 window: no MOVE at all — impossible trumps similarity.
+    let w3 = out.split("scan 3").nth(1).expect("{out}");
+    assert!(!w3.contains("MOVE"), "{w3}");
+    assert!(
+        w3.contains("DELETE page.html  (move impossible: source absent before window)"),
+        "{w3}"
+    );
+    assert!(
+        w3.contains("CREATE notes.md  (move impossible: source absent before window)"),
+        "{w3}"
+    );
+
+    let (code, out, e) = timeline(&root, &["--json"]);
+    assert_eq!(code, 0, "{e}");
+    let w: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    let w3 = &w[2];
+    assert_eq!(w3["counts"]["moved"], 0, "{w3}");
+    assert_eq!(w3["counts"]["deleted"], 1, "{w3}");
+    assert_eq!(w3["counts"]["created"], 1, "{w3}");
+    let evs = w3["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    assert_eq!(evs[0]["kind"], "delete");
+    assert_eq!(evs[0]["path"], "page.html");
+    assert_eq!(evs[1]["kind"], "create");
+    assert_eq!(evs[1]["path"], "notes.md");
+    for ev in evs {
+        assert_eq!(ev["corroboration"]["verdict"], "impossible", "{ev}");
+        assert_eq!(
+            ev["note"], "move impossible: source absent before window",
+            "{ev}"
+        );
+    }
+}

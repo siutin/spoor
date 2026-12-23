@@ -459,6 +459,14 @@ pub fn reconcile_watch(
             sources.push(e);
         }
     }
+    // Sources [..present_sources) are fresh deletions; the rest are older
+    // tombstones. Tombstones stay eligible for watch-forced pairs and the
+    // content-key pass (an exact-hash resurrection is a legitimate move)
+    // but NOT for inode continuity: a tombstone's deletion was already
+    // attributed in its own window, so pairing a live file against it via
+    // a recycled inode fabricates a cross-window move (spec 014a — the
+    // production failure where a scan-3 tombstone caught a scan-4 file).
+    let present_sources = sources.len();
     // tombstone sources: skip any whose path also appears live now — those are
     // handled as same-path revives, not moves.
     for e in prev.tombstones.values() {
@@ -501,7 +509,7 @@ pub fn reconcile_watch(
     {
         let mut src_by_inode: BTreeMap<(u64, u64), Vec<usize>> = BTreeMap::new();
         for (i, s) in sources.iter().enumerate() {
-            if used_src.contains(&i) {
+            if used_src.contains(&i) || i >= present_sources {
                 continue;
             }
             if let (Some(dev), Some(ino)) = (s.dev, s.inode) {
@@ -1073,5 +1081,47 @@ mod tests {
         assert!(changes
             .iter()
             .any(|c| c.kind == ChangeKind::Create && c.path == "c.txt"));
+    }
+
+    // Spec 014a: tombstones are not inode-continuity sources — the
+    // tombstone's deletion was already attributed in its own window, and
+    // inode reuse would fabricate a cross-window move. Here the tombstone
+    // even shares (dev,inode) AND passes the similarity gate (2/3 ≥ 0.5);
+    // the only pass that could pair it is inode continuity, so the new
+    // file must stay a plain create.
+    #[test]
+    fn tombstone_is_not_an_inode_move_source() {
+        let p = PrevState {
+            present: BTreeMap::new(),
+            tombstones: [(
+                "old.txt".to_string(),
+                chunked_entry(
+                    "old.txt",
+                    "h1",
+                    42,
+                    1200,
+                    &[("c1", 400), ("c2", 400), ("c3", 400)],
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let n = new_state(vec![chunked_entry(
+            "new.txt",
+            "h2",
+            42,
+            1200,
+            &[("c1", 400), ("c2", 400), ("c9", 400)],
+        )]);
+        let changes = reconcile_watch(&p, &n, &[], 0.5);
+        assert!(
+            !changes.iter().any(|c| c.kind == ChangeKind::Move),
+            "{changes:?}"
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.kind == ChangeKind::Create && c.path == "new.txt")
+        );
     }
 }
