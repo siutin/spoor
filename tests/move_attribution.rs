@@ -119,3 +119,65 @@ fn tied_duplicate_is_ambiguous_in_both() {
         serde_json::json!(["b1/x.txt", "b2/x.txt"])
     );
 }
+
+/// Spec 013: a recycled inode must not convict on its own. Real ext4 inode
+/// reuse can't be forced deterministically, so the test edits the ledger
+/// directly — point the disappeared file's recorded (dev,inode) at the new
+/// file's, exactly what rsync delete+create reuse looks like to the next
+/// scan. Content is unrelated, so the pairing must be rejected: honest
+/// delete + create, no move.
+#[test]
+fn recycled_inode_without_overlap_is_delete_create() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("v");
+    std::fs::create_dir_all(&root).unwrap();
+    // example-vault shape: a large html, multi-chunk.
+    let html: Vec<u8> = (0..116_651u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(root.join("page.html"), &html).unwrap();
+    let (code, _o, e) = cairn(&root, &["init", "."]);
+    assert_eq!(code, 0, "{e}");
+
+    // rsync-style delete + unrelated create.
+    std::fs::remove_file(root.join("page.html")).unwrap();
+    let md: Vec<u8> = (0..7_968u32).map(|i| (i * 7 % 251) as u8).collect();
+    std::fs::write(root.join("notes.md"), &md).unwrap();
+
+    // Simulate the inode reuse: record the deleted path with notes.md's
+    // real (dev,inode).
+    let m = std::fs::metadata(root.join("notes.md")).unwrap();
+    let st = std::process::Command::new("sqlite3")
+        .arg(root.join(".cairn/ledger.sqlite"))
+        .arg(format!(
+            "UPDATE entries SET dev={}, inode={} WHERE path='page.html'",
+            m.dev(),
+            m.ino()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "sqlite3: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let (code, _o, e) = cairn(&root, &["scan"]);
+    assert_eq!(code, 0, "{e}");
+    let moves = events_of_kind(&root, "move");
+    assert_eq!(
+        moves.len(),
+        0,
+        "inode reuse must not fabricate a move: {moves:?}"
+    );
+    let deletes = events_of_kind(&root, "delete");
+    assert!(
+        deletes.iter().any(|e| e["path"] == "page.html"),
+        "{deletes:?}"
+    );
+    let creates = events_of_kind(&root, "create");
+    assert!(
+        creates.iter().any(|e| e["path"] == "notes.md"),
+        "{creates:?}"
+    );
+}

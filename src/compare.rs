@@ -9,9 +9,8 @@
 //!   5. Remainders                                     → GONE / INTRODUCED
 //!   6. AGGREGATE    coherent file moves collapse into dir moves
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use crate::hash::Chunk;
 use crate::scan::{Entry, EntryType, TreeState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,8 +129,6 @@ impl CompareReport {
         }
     }
 }
-
-const SIZE_DELTA_SMALL: u64 = 64 * 1024;
 
 /// Compare two adapted tree states. `baseline` is "from", `target` is "to".
 pub fn compare(baseline: &TreeState, target: &TreeState, opts: &CompareOpts) -> CompareReport {
@@ -375,7 +372,7 @@ fn pair_similar(
         if !be.etype.carries_content() || b_chunks.is_empty() {
             continue;
         }
-        let b_hist = chunk_hist(b_chunks);
+        let b_hist = crate::pairing::chunk_hist(b_chunks);
         for tp in free_t.iter() {
             let te = t_map[*tp];
             let (Some(t_chunks), Some(t_size)) = (&te.chunks, te.size) else {
@@ -384,11 +381,11 @@ fn pair_similar(
             if !te.etype.carries_content() || t_chunks.is_empty() {
                 continue;
             }
-            if !size_compatible(b_size, t_size) {
+            if !crate::pairing::size_compatible(b_size, t_size) {
                 continue;
             }
-            let t_hist = chunk_hist(t_chunks);
-            let s = similarity(&b_hist, b_size, &t_hist, t_size);
+            let t_hist = crate::pairing::chunk_hist(t_chunks);
+            let s = crate::pairing::similarity(&b_hist, b_size, &t_hist, t_size);
             if s >= opts.similarity_threshold {
                 scored.push((s, be.path.clone(), te.path.clone()));
             }
@@ -419,40 +416,6 @@ fn pair_similar(
         r.hash = None;
         out.push(r);
     }
-}
-
-fn chunk_hist(chunks: &[Chunk]) -> HashMap<&str, (u64, u64)> {
-    // hash → (count, len)
-    let mut m: HashMap<&str, (u64, u64)> = HashMap::new();
-    for c in chunks {
-        let e = m.entry(c.hash.as_str()).or_insert((0, c.len));
-        e.0 += 1;
-    }
-    m
-}
-
-/// shared_bytes / max(bytes_A, bytes_B) — weighted multiset overlap.
-fn similarity(a: &HashMap<&str, (u64, u64)>, bytes_a: u64, b: &HashMap<&str, (u64, u64)>, bytes_b: u64) -> f64 {
-    let mut shared = 0u64;
-    for (h, (ca, len)) in a {
-        if let Some((cb, _)) = b.get(h) {
-            shared += (*ca).min(*cb) * len;
-        }
-    }
-    let denom = bytes_a.max(bytes_b);
-    if denom == 0 {
-        return 0.0;
-    }
-    shared as f64 / denom as f64
-}
-
-/// Candidate filter: size ratio within [1/1.5, 1.5] or absolute delta ≤ 64 KiB.
-fn size_compatible(a: u64, b: u64) -> bool {
-    if a == 0 || b == 0 {
-        return a == b;
-    }
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    hi * 2 <= lo * 3 || hi - lo <= SIZE_DELTA_SMALL
 }
 
 /// Stage 6: collapse coherent file moves into one dir record.
@@ -646,6 +609,7 @@ pub fn cmd_compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hash::Chunk;
     use crate::scan::TreeState;
 
     fn file(path: &str, hash: &str, size: u64, ino: u64) -> Entry {

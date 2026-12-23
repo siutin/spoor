@@ -11,8 +11,9 @@
 //! stage 6 and `cairn timeline` both collapse coherent file moves into
 //! directory moves through `collapse_dir_moves`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::hash::Chunk;
 use crate::scan::{Entry, EntryType};
 
 /// Path distance — count of components the two paths don't share.
@@ -50,6 +51,78 @@ pub fn pair_cost(b: &Entry, t: &Entry, allow_inode_match: bool) -> (bool, usize)
         && b.inode.is_some()
         && b.inode == t.inode);
     (inode_miss, path_distance(&b.path, &t.path))
+}
+
+/// Chunk-overlap corroboration for a hash-changed candidate pair, at
+/// compare's stage-4 (MOVED_MODIFIED) standard: both sides must carry
+/// content with non-empty chunk maps and a plausible size ratio, then
+/// weighted overlap ≥ `threshold`. Returns the score when corroborated;
+/// `None` when below threshold or unscorable (missing/empty chunks —
+/// e.g. files too small to chunk or single-chunk files that don't share
+/// their one chunk score zero anyway).
+///
+/// Scan's inode-continuity pass uses this to gate hash-changed inode
+/// matches (spec 013): inode evidence corroborates, never convicts alone.
+pub(crate) fn corroborated_similarity(b: &Entry, t: &Entry, threshold: f64) -> Option<f64> {
+    let (Some(b_chunks), Some(b_size)) = (&b.chunks, b.size) else {
+        return None;
+    };
+    let (Some(t_chunks), Some(t_size)) = (&t.chunks, t.size) else {
+        return None;
+    };
+    if !b.etype.carries_content()
+        || !t.etype.carries_content()
+        || b_chunks.is_empty()
+        || t_chunks.is_empty()
+        || !size_compatible(b_size, t_size)
+    {
+        return None;
+    }
+    let s = similarity(&chunk_hist(b_chunks), b_size, &chunk_hist(t_chunks), t_size);
+    (s >= threshold).then_some(s)
+}
+
+/// Small-file escape hatch for `size_compatible`: within this absolute
+/// delta, any size ratio is allowed.
+const SIZE_DELTA_SMALL: u64 = 64 * 1024;
+
+/// Candidate filter: size ratio within [1/1.5, 1.5] or absolute delta ≤ 64 KiB.
+pub(crate) fn size_compatible(a: u64, b: u64) -> bool {
+    if a == 0 || b == 0 {
+        return a == b;
+    }
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    hi * 2 <= lo * 3 || hi - lo <= SIZE_DELTA_SMALL
+}
+
+pub(crate) fn chunk_hist(chunks: &[Chunk]) -> HashMap<&str, (u64, u64)> {
+    // hash → (count, len)
+    let mut m: HashMap<&str, (u64, u64)> = HashMap::new();
+    for c in chunks {
+        let e = m.entry(c.hash.as_str()).or_insert((0, c.len));
+        e.0 += 1;
+    }
+    m
+}
+
+/// shared_bytes / max(bytes_A, bytes_B) — weighted multiset overlap.
+pub(crate) fn similarity(
+    a: &HashMap<&str, (u64, u64)>,
+    bytes_a: u64,
+    b: &HashMap<&str, (u64, u64)>,
+    bytes_b: u64,
+) -> f64 {
+    let mut shared = 0u64;
+    for (h, (ca, len)) in a {
+        if let Some((cb, _)) = b.get(h) {
+            shared += (*ca).min(*cb) * len;
+        }
+    }
+    let denom = bytes_a.max(bytes_b);
+    if denom == 0 {
+        return 0.0;
+    }
+    shared as f64 / denom as f64
 }
 
 /// Indices of all minimal elements (sorted); len>1 = tie.
