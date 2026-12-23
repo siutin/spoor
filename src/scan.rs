@@ -58,9 +58,10 @@ pub struct Entry {
     /// Relative path, '/'-separated, UTF-8; the root itself is "".
     pub path: String,
     pub etype: EntryType,
-    /// BLAKE3 hex of content; None for dir/symlink.
+    /// Algo-tagged BLAKE3 content identity (`b3:`/`cz1:`, spec 016);
+    /// None for dir/symlink.
     pub hash: Option<String>,
-    /// Bytes; None for dir.
+    /// Hashed-stream bytes (canonical length for `cz1:`); None for dir.
     pub size: Option<u64>,
     /// Unix permission bits (decimal in the manifest).
     pub mode: u32,
@@ -213,7 +214,7 @@ pub fn scan_tree(root: &Path, cfg: &Config, jobs: usize) -> Result<ScanOutput> {
         .iter()
         .map(|((dev, ino), members)| (*dev, *ino, root.join(&members[0])))
         .collect();
-    let digests = hash_all(&unique, jobs);
+    let digests = hash_all(&unique, jobs, cfg.canonical_max_size);
     let mut digest_by_key: BTreeMap<(u64, u64), hash::FileDigest> = BTreeMap::new();
     for (dev, ino, res) in digests {
         match res {
@@ -265,13 +266,18 @@ pub fn scan_tree(root: &Path, cfg: &Config, jobs: usize) -> Result<ScanOutput> {
 fn hash_all(
     items: &[(u64, u64, PathBuf)],
     jobs: usize,
+    canonical_max_size: u64,
 ) -> Vec<(u64, u64, std::result::Result<hash::FileDigest, String>)> {
     use rayon::prelude::*;
     let work = || {
         items
             .par_iter()
             .map(|(dev, ino, p)| {
-                (*dev, *ino, hash::hash_file(p).map_err(|e| e.to_string()))
+                (
+                    *dev,
+                    *ino,
+                    hash::hash_file(p, canonical_max_size).map_err(|e| e.to_string()),
+                )
             })
             .collect()
     };

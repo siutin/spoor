@@ -386,7 +386,11 @@ impl<'a> Builder<'a> {
     /// The path a `keep-both` local version moves to: `path.conflict-<hash8>`;
     /// a numeric suffix de-collides deterministically if the name is taken.
     fn conflict_dest(&self, path: &str, local_hash: &str) -> String {
-        let h8: String = local_hash.chars().take(8).collect();
+        // `conflict-<8 hex>` naming predates the algo tags — strip the tag.
+        let h8: String = crate::hash::digest_hex(local_hash)
+            .chars()
+            .take(8)
+            .collect();
         let base = format!("{path}.conflict-{h8}");
         if !self.desired.entries.contains_key(&base)
             && !self.baseline.entries.contains_key(&base)

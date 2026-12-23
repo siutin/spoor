@@ -96,9 +96,15 @@ pub fn cmd_stamp(root: &Path, output: &Path, opts: &StampOpts, quiet: bool) -> R
         Some(f) => f,
         None => infer_format(output)?,
     };
+    let canonical_max_size =
+        crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))?.canonical_max_size;
     match format {
-        StampFormat::TarZst => stamp_tar_zst(root, &state, &manifest_text, output, quiet)?,
-        StampFormat::Zip => stamp_zip(root, &state, &manifest_text, output, quiet)?,
+        StampFormat::TarZst => {
+            stamp_tar_zst(root, &state, &manifest_text, output, quiet, canonical_max_size)?
+        }
+        StampFormat::Zip => {
+            stamp_zip(root, &state, &manifest_text, output, quiet, canonical_max_size)?
+        }
     }
     Ok(0)
 }
@@ -138,14 +144,26 @@ fn append_file_content<W: Write>(
     ar_path: &str,
     abs: &Path,
     e: &Entry,
+    canonical_max_size: u64,
 ) -> Result<()> {
-    let f = File::open(abs)?;
+    // The member header needs the on-disk byte count — the ledger's
+    // `size` is the hashed-stream length, which differs for cz1 entries.
+    let stat_len = abs.metadata()?.len();
+    header.set_size(stat_len);
+    let mut f = File::open(abs)?;
+    let zip_magic = crate::canon::looks_like_zip(&mut f)?;
     let mut hr = HashingReader {
         inner: f,
         hasher: blake3::Hasher::new(),
     };
     ar.append_data(header, ar_path, &mut hr)?;
-    let actual = hr.hasher.finalize().to_hex().to_string();
+    // Zip members carry canonical identity: their ledger hash isn't the
+    // raw byte hash, so re-digest through the shared file hasher.
+    let actual = if zip_magic && stat_len <= canonical_max_size {
+        crate::hash::hash_file(abs, canonical_max_size)?.hash
+    } else {
+        format!("b3:{}", hr.hasher.finalize().to_hex())
+    };
     if e.hash.as_deref() != Some(actual.as_str()) {
         return Err(stale_err(&e.path));
     }
@@ -172,6 +190,7 @@ fn stamp_tar_zst(
     manifest_text: &str,
     output: &Path,
     quiet: bool,
+    canonical_max_size: u64,
 ) -> Result<()> {
     let file = File::create(output)?;
     let enc = zstd::stream::Encoder::new(file, 0)?.auto_finish();
@@ -204,12 +223,11 @@ fn stamp_tar_zst(
                 ar.append_data(&mut h, format!("{}/", e.path), io::empty())?;
             }
             EntryType::File => {
-                h.set_size(e.size.unwrap_or(0));
                 h.set_entry_type(tar::EntryType::Regular);
                 if !abs.exists() {
                     return Err(stale_err(&e.path));
                 }
-                append_file_content(&mut ar, &mut h, &e.path, &abs, e)?;
+                append_file_content(&mut ar, &mut h, &e.path, &abs, e, canonical_max_size)?;
                 packed += 1;
             }
             EntryType::Hardlink => {
@@ -220,15 +238,20 @@ fn stamp_tar_zst(
                         ar.append_link(&mut h, &e.path, canon)?;
                     } else {
                         // canonical member vanished — write content directly.
-                        h.set_size(e.size.unwrap_or(0));
                         h.set_entry_type(tar::EntryType::Regular);
-                        append_file_content(&mut ar, &mut h, &e.path, &abs, e)?;
+                        append_file_content(
+                            &mut ar,
+                            &mut h,
+                            &e.path,
+                            &abs,
+                            e,
+                            canonical_max_size,
+                        )?;
                         packed += 1;
                     }
                 } else {
-                    h.set_size(e.size.unwrap_or(0));
                     h.set_entry_type(tar::EntryType::Regular);
-                    append_file_content(&mut ar, &mut h, &e.path, &abs, e)?;
+                    append_file_content(&mut ar, &mut h, &e.path, &abs, e, canonical_max_size)?;
                     packed += 1;
                 }
             }
@@ -258,6 +281,7 @@ fn stamp_zip(
     manifest_text: &str,
     output: &Path,
     quiet: bool,
+    canonical_max_size: u64,
 ) -> Result<()> {
     use zip::write::SimpleFileOptions;
     let file = File::create(output)?;
@@ -296,13 +320,19 @@ fn stamp_zip(
                     e.path.clone(),
                     mode_attr(0o100000 | e.mode),
                 )?;
-                let f = File::open(&abs)?;
+                let mut f = File::open(&abs)?;
+                let stat_len = f.metadata()?.len();
+                let zip_magic = crate::canon::looks_like_zip(&mut f)?;
                 let mut hr = HashingReader {
                     inner: f,
                     hasher: blake3::Hasher::new(),
                 };
                 io::copy(&mut hr, &mut zw)?;
-                let actual = hr.hasher.finalize().to_hex().to_string();
+                let actual = if zip_magic && stat_len <= canonical_max_size {
+                    crate::hash::hash_file(&abs, canonical_max_size)?.hash
+                } else {
+                    format!("b3:{}", hr.hasher.finalize().to_hex())
+                };
                 if e.hash.as_deref() != Some(actual.as_str()) {
                     return Err(stale_err(&e.path));
                 }

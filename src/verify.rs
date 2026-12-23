@@ -93,7 +93,14 @@ impl VerifyReport {
 /// `cairn verify <source>`
 pub fn cmd_verify(root: &Path, source: &str, jobs: usize, json: bool, quiet: bool) -> Result<i32> {
     match crate::source::resolve(root, source, true)? {
-        SourceRef::Archive(path, kind) => verify_archive(&path, kind, json, quiet),
+        SourceRef::Archive(path, kind) => {
+            // No live-tree context for archive members — the tree's config
+            // when one is nearby, else the default cap (spec 016).
+            let cap = crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))
+                .unwrap_or_default()
+                .canonical_max_size;
+            verify_archive(&path, kind, json, quiet, cap)
+        }
         SourceRef::Dir(dir) | SourceRef::Ledger(dir) => verify_live(&dir, jobs, json, quiet),
         SourceRef::Manifest(path) | SourceRef::Checkpoint(path) => Err(Error::usage(format!(
             "{} is a manifest without content — verify needs content to check \
@@ -145,7 +152,13 @@ fn report_out(report: &VerifyReport, json: bool, quiet: bool, what: &str) -> Res
 
 // ---------- archive verify ----------
 
-fn verify_archive(path: &Path, kind: ArchiveKind, json: bool, quiet: bool) -> Result<i32> {
+fn verify_archive(
+    path: &Path,
+    kind: ArchiveKind,
+    json: bool,
+    quiet: bool,
+    canonical_max_size: u64,
+) -> Result<i32> {
     // No embedded manifest → foreign archive. Its manifest is synthetic, and
     // verify is meaningless for synthetic manifests (spec 003): report so.
     if crate::ingest::embedded_manifest(path, kind)?.is_none() {
@@ -161,12 +174,18 @@ fn verify_archive(path: &Path, kind: ArchiveKind, json: bool, quiet: bool) -> Re
         return Ok(0);
     }
     match kind {
-        ArchiveKind::Zip => verify_zip(path, json, quiet),
-        _ => verify_tar(path, kind, json, quiet),
+        ArchiveKind::Zip => verify_zip(path, json, quiet, canonical_max_size),
+        _ => verify_tar(path, kind, json, quiet, canonical_max_size),
     }
 }
 
-fn verify_tar(path: &Path, kind: ArchiveKind, json: bool, quiet: bool) -> Result<i32> {
+fn verify_tar(
+    path: &Path,
+    kind: ArchiveKind,
+    json: bool,
+    quiet: bool,
+    canonical_max_size: u64,
+) -> Result<i32> {
     let file = File::open(path)?;
     let reader: Box<dyn Read> = match kind {
         ArchiveKind::TarZst => Box::new(zstd::stream::Decoder::new(file)?),
@@ -196,9 +215,9 @@ fn verify_tar(path: &Path, kind: ArchiveKind, json: bool, quiet: bool) -> Result
         let hdr_type = e.header().entry_type();
         member_types.insert(name.clone(), hdr_type);
         if hdr_type == tar::EntryType::Regular {
-            let mut hasher = blake3::Hasher::new();
-            std::io::copy(&mut e, &mut HashWriter(&mut hasher))?;
-            member_hashes.insert(name, hasher.finalize().to_hex().to_string());
+            let len = e.header().size()?;
+            let h = crate::hash::hash_member_stream(&mut e, len, canonical_max_size)?;
+            member_hashes.insert(name, h);
         } else if hdr_type == tar::EntryType::Symlink || hdr_type == tar::EntryType::Link {
             let target = e
                 .link_name()?
@@ -315,18 +334,12 @@ fn check_tar_member(
     }
 }
 
-struct HashWriter<'a>(&'a mut blake3::Hasher);
-impl std::io::Write for HashWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.update(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn verify_zip(path: &Path, json: bool, quiet: bool) -> Result<i32> {
+fn verify_zip(
+    path: &Path,
+    json: bool,
+    quiet: bool,
+    canonical_max_size: u64,
+) -> Result<i32> {
     let file = File::open(path)?;
     let mut za = zip::ZipArchive::new(file)?;
     let mut manifest: Option<ParsedManifest> = None;
@@ -348,9 +361,17 @@ fn verify_zip(path: &Path, json: bool, quiet: bool) -> Result<i32> {
         let mode = f.unix_mode();
         member_meta.push((name.clone(), mode, is_dir));
         if !is_dir {
-            let mut hasher = blake3::Hasher::new();
-            std::io::copy(&mut f, &mut HashWriter(&mut hasher))?;
-            member_hashes.insert(name, hasher.finalize().to_hex().to_string());
+            // A symlink member's content is the target text — raw bytes,
+            // never a candidate for canonicalization.
+            let h = if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+                let mut hasher = blake3::Hasher::new();
+                std::io::copy(&mut f, &mut hasher)?;
+                format!("b3:{}", hasher.finalize().to_hex())
+            } else {
+                let len = f.size();
+                crate::hash::hash_member_stream(&mut f, len, canonical_max_size)?
+            };
+            member_hashes.insert(name, h);
         }
     }
     let Some(m) = manifest else {
@@ -389,8 +410,12 @@ fn verify_zip(path: &Path, json: bool, quiet: bool) -> Result<i32> {
                         } else {
                             // A zip symlink member's content is the verbatim
                             // target; compare via content hash.
-                            let want =
-                                crate::hash::hash_bytes(exp.link_target.as_deref().unwrap_or("").as_bytes());
+                            let want = format!(
+                                "b3:{}",
+                                crate::hash::hash_bytes(
+                                    exp.link_target.as_deref().unwrap_or("").as_bytes()
+                                )
+                            );
                             if member_hashes.get(&name).map(String::as_str)
                                 == Some(want.as_str())
                             {

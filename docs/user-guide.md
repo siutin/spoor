@@ -32,6 +32,8 @@ cairn log                   # see what happened, with move attribution
 
 **Hash is identity. Path is a time-varying attribute.** Every scan fully rehashes every file (BLAKE3). There is no mtime shortcut — a scan you can trust, at the cost of reading all content. On modern NVMe, BLAKE3 hashes multiple GB/s and scanning is parallel; for most trees this is seconds, not minutes.
 
+**Zips hash by contents, not bytes.** A zip's identity is its members' decompressed content, not its byte stream (`cz1:` digests) — so a zip re-packed with a different tool, order, or compression level still compares as the same file. Zips over 512 MiB (`canonical_max_size`), empty zips, encrypted or unsupported members, corrupt archives, and bomb-guard trips hash as raw bytes (`b3:`) instead. **Upgrade note:** the first scan after upgrading reports every zip as one `MODIFY` (`b3:` → `cz1:`); it's a one-time re-tagging, not content churn. Archives stamped before the upgrade keep verifying — pre-tag hashes read back as `b3:`.
+
 **Moves are detected even offline.** Renamed while cairn wasn't running? The next scan matches hashes and records a move, not a delete+create. Moved *and* edited? Content-defined chunking (FastCDC) finds partial overlap and reports it as moved-modified with a similarity score.
 
 **Directories are tracked too.** When ≥80% of a directory's files move coherently, cairn reports `MOVED dir a → b (47 files)` instead of 47 separate lines.

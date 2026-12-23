@@ -50,7 +50,7 @@ enum Check {
 }
 
 /// Inspect a journaled done-op against the live tree.
-fn verify_op(root: &Path, d: &DoneOp) -> Check {
+fn verify_op(root: &Path, d: &DoneOp, canonical_max_size: u64) -> Check {
     let inv = &d.inverse;
     match inv["op"].as_str().unwrap_or("") {
         "MOVE" | "REMOVE" => {
@@ -61,8 +61,8 @@ fn verify_op(root: &Path, d: &DoneOp) -> Check {
             match (&d.hash_after, lstat(&p)) {
                 // content op: hash must match
                 (Some(want), Some(md)) if md.is_file() => {
-                    match crate::hash::hash_file(&p).map(|h| h.hash) {
-                        Ok(got) if got == *want => Check::Clean,
+                    match crate::hash::hash_file(&p, canonical_max_size).map(|h| h.hash) {
+                        Ok(got) if got == crate::hash::retrofit_tag(want) => Check::Clean,
                         Ok(_) => Check::Diverged(format!("{rel} modified since apply")),
                         Err(e) => Check::Diverged(format!("{rel}: hash error {e}")),
                     }
@@ -88,8 +88,8 @@ fn verify_op(root: &Path, d: &DoneOp) -> Check {
             let p = root.join(rel);
             match (&d.hash_after, lstat(&p)) {
                 (Some(want), Some(md)) if md.is_file() => {
-                    match crate::hash::hash_file(&p).map(|h| h.hash) {
-                        Ok(got) if got == *want => Check::Clean,
+                    match crate::hash::hash_file(&p, canonical_max_size).map(|h| h.hash) {
+                        Ok(got) if got == crate::hash::retrofit_tag(want) => Check::Clean,
                         _ => Check::Diverged(format!("{rel} modified since apply")),
                     }
                 }
@@ -233,6 +233,10 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
             .as_str()
             .ok_or_else(|| Error::usage("journal missing target_root"))?,
     );
+    let canonical_max_size =
+        crate::config::Config::load(&target_root.join(crate::ledger::CAIRN_DIR))
+            .unwrap_or_default()
+            .canonical_max_size;
     let apply_id = path.file_stem().unwrap().to_string_lossy().into_owned();
 
     // Collect done ops with inverses, newest first.
@@ -254,7 +258,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
     // Verify phase: everything must be unmodified-since-apply.
     let mut divergent: Vec<String> = Vec::new();
     for d in &dones {
-        if let Check::Diverged(reason) = verify_op(&target_root, d) {
+        if let Check::Diverged(reason) = verify_op(&target_root, d, canonical_max_size) {
             divergent.push(reason);
         }
     }
@@ -337,7 +341,7 @@ pub fn cmd_rollback(root: &Path, journal_arg: &str, force: bool, json_out: bool)
         journal.intent(d.seq, &inv)?;
         // Divergent (force mode): quarantine the file, skip the inverse —
         // its content is preserved but can't be moved back unchanged.
-        let check = verify_op(&target_root, d);
+        let check = verify_op(&target_root, d, canonical_max_size);
         if let Check::Diverged(reason) = check {
             // Quarantine the divergent path itself.
             let rel = match inv["op"].as_str().unwrap_or("") {

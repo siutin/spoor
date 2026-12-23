@@ -74,8 +74,14 @@ fn lstat(p: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(p).ok()
 }
 
-fn hash_path(p: &Path) -> Result<String> {
-    Ok(crate::hash::hash_file(p)?.hash)
+fn hash_path(p: &Path, canonical_max_size: u64) -> Result<String> {
+    Ok(crate::hash::hash_file(p, canonical_max_size)?.hash)
+}
+
+/// Plans may carry hashes written before the algo tags existed — treat
+/// untagged wants as raw `b3:` (spec 016).
+fn want_tagged(want: &Option<String>) -> Option<String> {
+    want.as_ref().map(|h| crate::hash::retrofit_tag(h))
 }
 
 /// f64 epoch seconds → FileTime without losing the nanosecond part.
@@ -227,10 +233,14 @@ fn extract_member(archive: &Path, kind: ArchiveKind, member: &str, dest: &Path) 
 /// expected hash. On mismatch the artifact we just created is removed
 /// (removing our own freshly-created file is not user-data destruction)
 /// and the op fails.
-fn verify_written(abs: &Path, want: &Option<String>) -> Result<Option<String>> {
-    let got = hash_path(abs)?;
-    if let Some(w) = want
-        && *w != got
+fn verify_written(
+    abs: &Path,
+    want: &Option<String>,
+    canonical_max_size: u64,
+) -> Result<Option<String>> {
+    let got = hash_path(abs, canonical_max_size)?;
+    if let Some(w) = want_tagged(want)
+        && w != got
     {
         let _ = fs::remove_file(abs);
         return Err(Error::msg(format!(
@@ -243,7 +253,7 @@ fn verify_written(abs: &Path, want: &Option<String>) -> Result<Option<String>> {
 
 /// Execute one op against `root`; on success returns the done-line extras
 /// (hash_after + inverse op for rollback).
-fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
+fn exec_op(root: &Path, acc: &Accessor, op: &Op, canonical_max_size: u64) -> Result<Value> {
     match op {
         Op::Move { from, to, .. } => {
             let (f, t) = (root.join(from), root.join(to));
@@ -253,7 +263,11 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
                 .symlink_metadata()
                 .map(|m| m.is_file())
                 .unwrap_or(false);
-            let hash_after = if is_file { Some(hash_path(&t)?) } else { None };
+            let hash_after = if is_file {
+                Some(hash_path(&t, canonical_max_size)?)
+            } else {
+                None
+            };
             Ok(json!({
                 "hash_after": hash_after,
                 "inverse": {"op": "MOVE", "from": to, "to": from},
@@ -270,7 +284,7 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
                 apply_meta(&t, m, false)?;
             }
             let Op::Copy { hash, .. } = op else { unreachable!() };
-            let hash_after = verify_written(&t, &Some(hash.clone()))?;
+            let hash_after = verify_written(&t, &Some(hash.clone()), canonical_max_size)?;
             Ok(json!({
                 "hash_after": hash_after,
                 "inverse": {"op": "REMOVE", "path": to},
@@ -297,7 +311,7 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
             if let Some(m) = meta {
                 apply_meta(&t, m, false)?;
             }
-            let hash_after = verify_written(&t, hash)?;
+            let hash_after = verify_written(&t, hash, canonical_max_size)?;
             Ok(json!({
                 "hash_after": hash_after,
                 "inverse": {"op": "REMOVE", "path": to},
@@ -316,7 +330,7 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
                 .map(|m| m.is_file())
                 .unwrap_or(false);
             let hash_after = if is_file {
-                Some(hash_path(&dest)?)
+                Some(hash_path(&dest, canonical_max_size)?)
             } else {
                 None
             };
@@ -360,7 +374,7 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
             let is_link = md.file_type().is_symlink();
             apply_meta(&p, after, is_link)?;
             let hash_after = if md.is_file() {
-                Some(hash_path(&p)?)
+                Some(hash_path(&p, canonical_max_size)?)
             } else {
                 None
             };
@@ -405,7 +419,7 @@ fn exec_op(root: &Path, acc: &Accessor, op: &Op) -> Result<Value> {
 
 /// Revalidate an op's preconditions against the live tree. Returns
 /// Err(reason) → the op is skipped with a warning (never executed blind).
-fn precheck(root: &Path, op: &Op) -> std::result::Result<(), String> {
+fn precheck(root: &Path, op: &Op, canonical_max_size: u64) -> std::result::Result<(), String> {
     let absent = |rel: &str| -> std::result::Result<(), String> {
         if lstat(&root.join(rel)).is_some() {
             Err(format!("destination {rel} already exists (drift since planning)"))
@@ -422,10 +436,10 @@ fn precheck(root: &Path, op: &Op) -> std::result::Result<(), String> {
             return Err(format!("{rel} is no longer a regular file"));
         }
         if let Some(h) = want {
-            let got = crate::hash::hash_file(&p)
+            let got = crate::hash::hash_file(&p, canonical_max_size)
                 .map(|d| d.hash)
                 .map_err(|e| format!("hash {rel}: {e}"))?;
-            if got != *h {
+            if got != crate::hash::retrofit_tag(h) {
                 return Err(format!("{rel} content changed since planning"));
             }
         }
@@ -540,6 +554,9 @@ pub fn cmd_apply(plan_path: &Path, opts: &ApplyOpts) -> Result<i32> {
         )));
     }
     let acc = Accessor::from_plan(&plan)?;
+    let canonical_max_size = crate::config::Config::load(&root.join(crate::ledger::CAIRN_DIR))
+        .unwrap_or_default()
+        .canonical_max_size;
     let journal_dir = root.join(crate::ledger::CAIRN_DIR).join(crate::journal::JOURNAL_DIR);
     let phash = crate::plan::plan_hash(&plan.ops)?;
 
@@ -622,7 +639,7 @@ pub fn cmd_apply(plan_path: &Path, opts: &ApplyOpts) -> Result<i32> {
         }
         // WRITE-AHEAD: intent fsynced before any mutation.
         journal.intent(*seq, &serde_json::to_value(op)?)?;
-        if let Err(reason) = precheck(&root, op) {
+        if let Err(reason) = precheck(&root, op, canonical_max_size) {
             let w = format!("op {seq} {}: skipped — {reason}", op.name());
             warnings.push(w.clone());
             eprintln!("warning: {w}");
@@ -630,7 +647,7 @@ pub fn cmd_apply(plan_path: &Path, opts: &ApplyOpts) -> Result<i32> {
             *counts.entry("skipped".into()).or_default() += 1;
             continue;
         }
-        match exec_op(&root, &acc, op) {
+        match exec_op(&root, &acc, op, canonical_max_size) {
             Ok(extra) => {
                 if let Op::Quarantine { path, quarantine_dest, hash } = op {
                     records.push(crate::quarantine::Record {

@@ -248,10 +248,16 @@ impl ParsedEntry {
 }
 
 /// Parse a manifest. Unknown top-level keys are ignored (forward compat);
-/// unknown `format`/`version` is a hard error (spec 003).
+/// unknown `format`/`version` is a hard error (spec 003). Untagged entry
+/// hashes — written by pre-tagging builds — normalize to `b3:` (spec 016).
 pub fn parse(text: &str) -> Result<ParsedManifest> {
-    let m: ParsedManifest = serde_json::from_str(text)
+    let mut m: ParsedManifest = serde_json::from_str(text)
         .map_err(|e| Error::usage(format!("invalid manifest.json: {e}")))?;
+    for e in &mut m.entries {
+        if let Some(h) = &mut e.hash {
+            *h = crate::hash::retrofit_tag(h);
+        }
+    }
     if m.format != FORMAT {
         return Err(Error::usage(format!(
             "unknown manifest format {:?} (expected {FORMAT:?})",

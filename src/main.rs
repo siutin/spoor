@@ -2,6 +2,7 @@
 //! main.rs is clap wiring only; logic lives in the modules.
 
 mod apply;
+mod canon;
 mod checkpoint;
 mod cli;
 mod compare;
