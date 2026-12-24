@@ -7,6 +7,7 @@
 //! never writes `entries` — scan remains the sole authority on tree state.
 
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -141,10 +142,8 @@ struct Watcher {
 
 impl Watcher {
     fn ignored(&self, rel: &str, is_dir: bool) -> bool {
-        rel == ".spoor"
-            || rel.starts_with(".spoor/")
-            || rel == ".cairn"
-            || rel.starts_with(".cairn/")
+        rel.split('/')
+            .any(|c| crate::ignore::is_pruned_name(OsStr::new(c)))
             || self.matcher.matched(rel, is_dir).is_ignore()
     }
 

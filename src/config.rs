@@ -16,7 +16,8 @@ pub struct Config {
     pub hash_algo: String,
     /// Similarity threshold for move+edit detection (P2; recorded here).
     pub similarity_threshold: f64,
-    /// gitignore-style globs excluded from scanning. `.spoor` is always ignored.
+    /// gitignore-style globs excluded from scanning. `.spoor` and `.git`
+    /// are always ignored.
     pub ignore: Vec<String>,
     /// Compressed-size cap for canonical zip hashing in bytes (spec 016):
     /// zips above it hash as raw bytes. 0 disables canonical hashing.
@@ -87,7 +88,8 @@ hash_algo = "blake3"
 # Similarity threshold for move+edit detection.
 similarity_threshold = 0.5
 
-# gitignore-style globs excluded from scanning (".spoor" is always ignored).
+# gitignore-style globs excluded from scanning (".spoor" and ".git" are
+# always ignored).
 ignore = []
 
 # Compressed-size cap (bytes) for canonical zip hashing: zips above it

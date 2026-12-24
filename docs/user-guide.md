@@ -47,6 +47,8 @@ spoor timeline              # see what happened, window by window
 
 `.spoor/config.toml` keys: `hash_algo` (only `blake3`), `similarity_threshold` (move+edit cutoff, default 0.5), `ignore` (gitignore-style globs), `canonical_max_size` (compressed-size cap for canonical zip hashing), `[reconcile] conflict_policy`, `[watcher] excludes`.
 
+**`.git` is always ignored,** just like `.spoor`: any entry named `.git` — directory, file, or symlink, at any depth — is pruned from scans, status, and watcher events, and no `ignore` glob can re-include it. Tracking version-control internals is a non-goal: objects churn constantly and drown real changes in noise. Two consequences worth knowing: a foreign archive that *does* contain `.git` entries compares against your tree as `GONE`/`INTRODUCED` (that is what your tree means), and if a ledger written by an older version still holds `.git` paths, they tombstone out as deletes on the next scan — once, then never again.
+
 ## Sources
 
 Most commands that take a "source" accept all of these:

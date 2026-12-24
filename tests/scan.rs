@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::*;
 
 #[test]
@@ -204,4 +206,144 @@ fn no_spoor_root_errors() {
     let (code, _o, err) = spoor(tmp.path(), &["scan"]);
     assert_eq!(code, 2, "scan without ledger → usage error: {err}");
     assert!(err.contains("init"), "{err}");
+}
+
+// ---------- spec 018: ignore globs apply; `.git` always pruned ----------
+
+/// Relative paths recorded in the current tree manifest.
+fn manifest_paths(root: &Path) -> Vec<String> {
+    let (code, out, err) = spoor(root, &["manifest", "--no-chunks"]);
+    assert_eq!(code, 0, "manifest failed: {err}");
+    let m: serde_json::Value = serde_json::from_str(&out).unwrap();
+    m["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// True when `rel` has `.git` as a path component (exact-name match).
+fn has_git_component(rel: &str) -> bool {
+    rel.split('/').any(|c| c == ".git")
+}
+
+/// Spec 018 regression: a non-empty `ignore` config actually excludes
+/// matching paths. The bug this guards: globs were fed to
+/// `GitignoreBuilder::add`, which reads gitignore FILES — every glob
+/// errored or silently did nothing.
+#[test]
+fn ignore_globs_exclude_paths_in_scan_and_status() {
+    let f = Fixture::build();
+    f.init_quiet();
+    std::fs::write(
+        f.path(".spoor/config.toml"),
+        "ignore = [\"*.log\", \"build/\"]\n",
+    )
+    .unwrap();
+    std::fs::write(f.path("debug.log"), b"log\n").unwrap();
+    std::fs::create_dir_all(f.path("build")).unwrap();
+    std::fs::write(f.path("build/out.o"), b"obj\n").unwrap();
+    std::fs::write(f.path("keep.txt"), b"keep\n").unwrap();
+    let (code, _o, err) = f.scan();
+    assert_eq!(code, 0, "scan failed: {err}");
+    for e in events_of_kind(&f.root(), "create") {
+        let p = e["path"].as_str().unwrap_or("");
+        assert!(
+            !p.ends_with(".log") && !p.starts_with("build"),
+            "ignored path recorded: {e}"
+        );
+    }
+    let paths = manifest_paths(&f.root());
+    assert!(paths.iter().any(|p| p == "keep.txt"), "{paths:?}");
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.ends_with(".log") || p == "build" || p.starts_with("build/")),
+        "ignored paths in manifest: {paths:?}"
+    );
+    let (code, out, err) = f.status();
+    assert_eq!(code, 0, "status failed: {err}");
+    assert!(out.contains("clean"), "{out}");
+}
+
+/// `.git` dirs are version-control machinery: never scanned, never
+/// reported, never an event (spec 018).
+#[test]
+fn dot_git_dir_is_pruned() {
+    let f = Fixture::build();
+    std::fs::create_dir_all(f.path(".git/objects/ab")).unwrap();
+    std::fs::write(f.path(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(f.path(".git/objects/ab/cdef0123"), b"blob\n").unwrap();
+    f.init_quiet();
+    let paths = manifest_paths(&f.root());
+    assert!(!paths.iter().any(|p| has_git_component(p)), "{paths:?}");
+    for e in events_json(&f.root()) {
+        for k in ["path", "old_path"] {
+            let p = e[k].as_str().unwrap_or("");
+            assert!(!has_git_component(p), ".git in {k} of event: {e}");
+        }
+    }
+    // churn inside .git produces nothing on rescan
+    std::fs::write(f.path(".git/HEAD"), b"ref: refs/heads/topic\n").unwrap();
+    std::fs::write(f.path(".git/objects/ab/ffff0000"), b"more\n").unwrap();
+    let (code, out, err) = f.scan();
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("no changes"), "{out}");
+    let (code, out, err) = f.status();
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("clean"), "{out}");
+}
+
+/// A `.git` FILE (git worktree pointer) or symlink is pruned too —
+/// it is still machinery (spec 018).
+#[test]
+fn dot_git_file_and_symlink_are_pruned() {
+    let f = Fixture::build();
+    std::fs::write(f.path(".git"), b"gitdir: /elsewhere/main.git\n").unwrap();
+    std::fs::create_dir_all(f.path("wt")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere.git", f.path("wt/.git")).unwrap();
+    f.init_quiet();
+    let paths = manifest_paths(&f.root());
+    assert!(paths.iter().any(|p| p == "wt"), "{paths:?}");
+    assert!(!paths.iter().any(|p| has_git_component(p)), "{paths:?}");
+}
+
+/// Nested `.git` is pruned at any depth; a file merely *named* `x.git`
+/// is ordinary content — exact-name match only (spec 018).
+#[test]
+fn nested_dot_git_pruned_x_git_kept() {
+    let f = Fixture::build();
+    std::fs::create_dir_all(f.path("a/b/.git/hooks")).unwrap();
+    std::fs::write(f.path("a/b/.git/config"), b"[core]\n").unwrap();
+    std::fs::write(f.path("x.git"), b"ordinary file\n").unwrap();
+    f.init_quiet();
+    let paths = manifest_paths(&f.root());
+    assert!(paths.iter().any(|p| p == "x.git"), "{paths:?}");
+    assert!(paths.iter().any(|p| p == "a/b"), "{paths:?}");
+    assert!(!paths.iter().any(|p| has_git_component(p)), "{paths:?}");
+}
+
+/// No user glob can re-include `.git` — pruning is absolute and
+/// independent of the ignore matcher (spec 018).
+#[test]
+fn user_globs_cannot_reinclude_dot_git() {
+    let f = Fixture::build();
+    std::fs::create_dir_all(f.path("keep/.git/objects")).unwrap();
+    std::fs::write(f.path("keep/.git/HEAD"), b"ref\n").unwrap();
+    std::fs::write(f.path("keep/note.txt"), b"hi\n").unwrap();
+    f.init_quiet();
+    std::fs::write(
+        f.path(".spoor/config.toml"),
+        "ignore = [\"!keep/.git\", \"!keep/.git/**\"]\n",
+    )
+    .unwrap();
+    let (code, _o, err) = f.scan();
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = f.status();
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("clean"), "{out}");
+    let paths = manifest_paths(&f.root());
+    assert!(paths.iter().any(|p| p == "keep/note.txt"), "{paths:?}");
+    assert!(!paths.iter().any(|p| has_git_component(p)), "{paths:?}");
 }

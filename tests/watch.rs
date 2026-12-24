@@ -515,3 +515,26 @@ fn watch_during_apply_no_deadlock() {
     let (code, out, err) = spoor(&target, &["scan"]);
     assert_eq!(code, 0, "{out} {err}");
 }
+
+/// Spec 018: `.git` is pruned like `.spoor` — creates inside it (and a
+/// `.git` dir created mid-watch) produce no hints and no registered watch.
+#[test]
+fn watcher_ignores_dot_git() {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path();
+    std::fs::write(r.join("keep.txt"), "x").unwrap();
+    assert_eq!(spoor(r, &["init", "."]).0, 0);
+
+    let w = spawn_watch(r);
+    std::fs::create_dir_all(r.join(".git/objects")).unwrap();
+    std::fs::write(r.join(".git/HEAD"), "ref\n").unwrap();
+    std::fs::create_dir_all(r.join("sub/.git")).unwrap();
+    std::fs::write(r.join("sub/.git/x"), "y").unwrap();
+    std::fs::write(r.join("real.txt"), "y").unwrap(); // control
+    wait_for(|| hints(r).contains("real.txt"), 5, "real.txt hint");
+    w.stop();
+
+    let h = hints(r);
+    assert!(h.contains("real.txt"), "{h}");
+    assert!(!h.contains(".git"), "watcher emitted .git hints: {h}");
+}
