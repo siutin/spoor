@@ -282,6 +282,7 @@ fn build_window(
         ts: s.ts,
         entries: s.entries,
         branch: s.branch.clone(),
+        message: s.message.clone(),
         baseline,
         merge,
         expanded: Vec::new(),
@@ -295,6 +296,8 @@ struct Window {
     entries: i64,
     /// The lane this scan recorded onto (spec 019).
     branch: String,
+    /// The owner's annotation (spec 020); absent when unset.
+    message: Option<String>,
     baseline: bool,
     /// Some((merged lane, its first scan, its last scan)) on merge scans.
     merge: Option<(String, Option<i64>, Option<i64>)>,
@@ -551,9 +554,15 @@ fn corroborated_events(e: &EventRow, verdict: Corr) -> Vec<DisplayEv> {
     }
 }
 
-/// `--since`/`--until`: a scan id, or an ISO prefix resolved to the scan
-/// nearest that instant (earlier wins on ties — the checkpoint rule).
-fn resolve_bound(scans: &[ScanRow], arg: Option<&str>, flag: &str) -> Result<Option<i64>> {
+/// `--since`/`--until`/`note` argument → scan id: bare digits are the id
+/// itself (must exist); anything else is a date/datetime prefix resolved
+/// to the nearest scan, earlier wins on ties (the checkpoint rule).
+/// `spoor note` reuses it (spec 020: `<scan>` is "the ordinary scan id").
+pub(crate) fn resolve_bound(
+    scans: &[ScanRow],
+    arg: Option<&str>,
+    flag: &str,
+) -> Result<Option<i64>> {
     let Some(a) = arg else { return Ok(None) };
     if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) {
         let want: i64 = a.parse().unwrap();
@@ -807,13 +816,42 @@ fn iso(ts: f64) -> String {
         .unwrap_or_else(|| format!("{ts}"))
 }
 
+/// The one-line message form for headers and lane lines (spec 020):
+/// first line only, ~60 chars max with an ellipsis.
+pub(crate) fn message_headline(m: &str) -> String {
+    let first = m.lines().next().unwrap_or("");
+    if first.chars().count() > 60 {
+        format!("{}…", first.chars().take(59).collect::<String>())
+    } else {
+        first.to_string()
+    }
+}
+
 /// One window's header plus its event lines — the shared unit for
 /// top-level printing and --expand-merges sub-sections (spec 019).
 /// `in_expansion` suppresses the lane tag (the sub-section header names it).
 fn window_lines(w: &Window, opts: &TimelineOpts, in_expansion: bool) -> Vec<String> {
+    // The merge-lineage string, when this window is one — built once for
+    // both the header bit and the message-dedupe check below.
+    let lineage = w.merge.as_ref().map(|(merged, base, tip)| {
+        let range = match (base, tip) {
+            (Some(b), Some(t)) => format!("scans {b}–{t}"),
+            _ => "no scans".to_string(),
+        };
+        format!("merge of '{merged}' ({range})")
+    });
+    // The message appends ` — <headline>` to the header — except when it
+    // IS the auto-generated merge lineage, which the header already
+    // carries verbatim (spec 020; the text would print twice).
+    let note = w
+        .message
+        .as_deref()
+        .filter(|m| Some(*m) != lineage.as_deref())
+        .map(|m| format!(" — {}", message_headline(m)))
+        .unwrap_or_default();
     if w.baseline {
         return vec![format!(
-            "scan {} · baseline · {} · {} entries",
+            "scan {} · baseline · {} · {} entries{note}",
             w.scan_id,
             iso(w.ts),
             w.entries
@@ -823,12 +861,8 @@ fn window_lines(w: &Window, opts: &TimelineOpts, in_expansion: bool) -> Vec<Stri
     let mut header = format!("scan {} · {}", w.scan_id, iso(w.ts));
     // Merge windows headline their lineage: the scan is main's record of
     // the lane folding in (spec 019).
-    if let Some((merged, base, tip)) = &w.merge {
-        let range = match (base, tip) {
-            (Some(b), Some(t)) => format!("scans {b}–{t}"),
-            _ => "no scans".to_string(),
-        };
-        header.push_str(&format!(" · merge of '{merged}' ({range})"));
+    if let Some(l) = &lineage {
+        header.push_str(&format!(" · {l}"));
     }
     // Windows shown off their lane's home view carry the lane tag — e.g.
     // an abandoned lane's scans folded into the default timeline by
@@ -839,7 +873,7 @@ fn window_lines(w: &Window, opts: &TimelineOpts, in_expansion: bool) -> Vec<Stri
     {
         header.push_str(&format!(" · lane '{}'", w.branch));
     }
-    header.push_str(&format!(" · {}", summary_text(&c)));
+    header.push_str(&format!(" · {}{note}", summary_text(&c)));
     let mut lines = vec![header];
     if w.display.is_empty() {
         return lines;
@@ -927,6 +961,10 @@ fn window_json(w: &Window) -> Value {
             "base_scan": base,
             "tip_scan": tip,
         });
+    }
+    // Spec 020: full message, key absent (not null) when unset.
+    if let Some(m) = &w.message {
+        o["message"] = json!(m);
     }
     if !w.expanded.is_empty() {
         o["expanded"] = json!(w.expanded.iter().map(window_json).collect::<Vec<_>>());

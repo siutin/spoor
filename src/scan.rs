@@ -395,6 +395,8 @@ pub struct ScanOpts {
     pub quiet: bool,
     pub exit_code: bool,
     pub rebuild: bool,
+    /// `-m` — the owner's annotation recorded with this scan (spec 020).
+    pub message: Option<String>,
 }
 
 /// What a recorded scan left behind: its row id, lane, counts, applied
@@ -403,11 +405,22 @@ pub struct ScanRun {
     pub scan_id: i64,
     /// The lane the scan recorded onto (spec 019).
     pub branch: String,
+    /// The message stored on the row (spec 020).
+    pub message: Option<String>,
     pub files: i64,
     pub dirs: i64,
     pub bytes: i64,
     pub changes: Vec<crate::reconcile_scan::Change>,
     pub warnings: Vec<String>,
+}
+
+/// What kind of scan row to write: its `trigger` tag, the optional
+/// event-diff `event_base` (merge windows diff main-tip → tree-now,
+/// spec 019), and the owner's `message` annotation (spec 020).
+pub struct ScanRequest<'a> {
+    pub trigger: &'a str,
+    pub event_base: Option<&'a TreeState>,
+    pub message: Option<&'a str>,
 }
 
 /// The shared scan body: begin → scan_tree → apply_scan → finish →
@@ -421,11 +434,10 @@ pub fn run_scan(
     ledger: &Ledger,
     jobs: usize,
     quiet: bool,
-    trigger: &str,
-    event_base: Option<&TreeState>,
+    req: &ScanRequest<'_>,
 ) -> Result<ScanRun> {
     let branch = ledger.current_branch()?;
-    let scan_id = ledger.begin_scan(trigger, &branch)?;
+    let scan_id = ledger.begin_scan(req.trigger, &branch)?;
     let out = match scan_tree(root, cfg, jobs) {
         Ok(o) => o,
         Err(e) => {
@@ -443,7 +455,7 @@ pub fn run_scan(
         scan_id,
         "scan",
         cfg.similarity_threshold,
-        event_base,
+        req.event_base,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -458,10 +470,15 @@ pub fn run_scan(
         out.state.total_bytes() as i64,
         "ok",
     )?;
+    // The message is an annotation on the row, not observational data —
+    // written after the scan commits so an interrupted scan keeps none.
+    if let Some(m) = req.message {
+        ledger.set_message(scan_id, Some(m))?;
+    }
     // Checkpoint after the ledger transaction commits (spec 010); failure
     // is a warning, never a scan failure.
     let mut warnings = out.warnings;
-    if let Err(e) = crate::checkpoint::write(root, scan_id, trigger, &out.state) {
+    if let Err(e) = crate::checkpoint::write(root, scan_id, req.trigger, &out.state) {
         let w = format!("checkpoint write failed: {e}");
         if !quiet {
             eprintln!("warning: {w}");
@@ -471,6 +488,7 @@ pub fn run_scan(
     Ok(ScanRun {
         scan_id,
         branch,
+        message: req.message.filter(|m| !m.is_empty()).map(str::to_string),
         files: out.state.count_files() as i64,
         dirs: out.state.count_dirs() as i64,
         bytes: out.state.total_bytes() as i64,
@@ -542,7 +560,7 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// `spoor scan [--exit-code] [--rebuild]`
+/// `spoor scan [--exit-code] [--rebuild] [-m MSG]`
 pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
     if opts.rebuild {
         rebuild_ledger(root)?;
@@ -550,7 +568,18 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
     let state_dir = root.join(".spoor");
     let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::open(root)?;
-    let run = run_scan(root, &cfg, &ledger, opts.jobs, opts.quiet, "scan", None)?;
+    let run = run_scan(
+        root,
+        &cfg,
+        &ledger,
+        opts.jobs,
+        opts.quiet,
+        &ScanRequest {
+            trigger: "scan",
+            event_base: None,
+            message: opts.message.as_deref(),
+        },
+    )?;
     let summary = crate::reconcile_scan::summarize(&run.changes);
     if opts.json {
         let mut o = serde_json::json!({
@@ -566,6 +595,10 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
         if run.branch != crate::ledger::MAIN_BRANCH {
             o["branch"] = serde_json::json!(run.branch);
         }
+        // Spec 020: the message key exists only when set — same rule.
+        if let Some(m) = &run.message {
+            o["message"] = serde_json::json!(m);
+        }
         println!("{}", serde_json::to_string(&o)?);
     } else if !opts.quiet {
         println!(
@@ -576,9 +609,59 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
         if run.branch != crate::ledger::MAIN_BRANCH {
             println!("on branch '{}'", run.branch);
         }
+        if let Some(m) = &run.message {
+            println!("note: {m}");
+        }
     }
     if opts.exit_code && !summary.is_empty() {
         return Ok(1);
+    }
+    Ok(0)
+}
+
+/// `spoor note <scan> [-m MSG]` — the annotation layer (spec 020). With
+/// `-m` the message is set/replaced verbatim ("" clears to NULL); without
+/// it the current message prints verbatim. `<scan>` resolves like
+/// timeline's --since/--until (scan id, or a date prefix → nearest scan).
+/// Never interactive.
+pub fn cmd_note(root: &Path, arg: &str, message: Option<&str>, json: bool) -> Result<i32> {
+    let ledger = Ledger::open(root)?;
+    let scans = ledger.query_scans()?;
+    let id = crate::timeline::resolve_bound(&scans, Some(arg), "note")?
+        .expect("resolve_bound always resolves a provided arg");
+    let row = ledger
+        .scan_row(id)?
+        .ok_or_else(|| Error::usage(format!("note: no scan {id}")))?;
+    match message {
+        Some(m) => {
+            let m = if m.is_empty() { None } else { Some(m) };
+            ledger.set_message(row.id, m)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&serde_json::json!({
+                        "scan_id": row.id,
+                        "message": m,
+                    }))?
+                );
+            } else {
+                match m {
+                    Some(m) => println!("{m}"),
+                    None => println!("cleared note on scan {}", row.id),
+                }
+            }
+        }
+        None => {
+            if json {
+                let mut o = serde_json::json!({ "scan_id": row.id });
+                if let Some(m) = &row.message {
+                    o["message"] = serde_json::json!(m);
+                }
+                println!("{}", serde_json::to_string(&o)?);
+            } else if let Some(m) = &row.message {
+                println!("{m}");
+            }
+        }
     }
     Ok(0)
 }

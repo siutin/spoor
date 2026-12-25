@@ -61,6 +61,7 @@ fn run(cli: &cli::Cli) -> Result<i32> {
         cli::Commands::Scan {
             exit_code,
             rebuild,
+            message,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             scan::cmd_scan(
@@ -71,8 +72,13 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                     quiet: cli.quiet,
                     exit_code: *exit_code,
                     rebuild: *rebuild,
+                    message: message.clone(),
                 },
             )
+        }
+        cli::Commands::Note { scan, message } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            scan::cmd_note(&root, scan, message.as_deref(), cli.json)
         }
         cli::Commands::Status => {
             let root = resolve_root(cli.root.as_deref())?;
@@ -131,8 +137,11 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                 Some(cli::BranchAction::Switch { name }) => {
                     branch::BranchCmd::Switch { name: name.clone() }
                 }
-                Some(cli::BranchAction::Merge { name }) => {
-                    branch::BranchCmd::Merge { name: name.clone() }
+                Some(cli::BranchAction::Merge { name, message }) => {
+                    branch::BranchCmd::Merge {
+                        name: name.clone(),
+                        message: message.clone(),
+                    }
                 }
                 Some(cli::BranchAction::Abandon { name, yes }) => branch::BranchCmd::Abandon {
                     name: name.clone(),

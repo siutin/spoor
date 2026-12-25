@@ -17,7 +17,7 @@ pub enum BranchCmd {
     List { include_abandoned: bool },
     Start { name: String },
     Switch { name: String },
-    Merge { name: String },
+    Merge { name: String, message: Option<String> },
     Abandon { name: String, yes: bool },
     Purge { name: String, yes: bool },
 }
@@ -36,7 +36,9 @@ pub fn cmd_branch(
         BranchCmd::List { include_abandoned } => list(&ledger, *include_abandoned, json),
         BranchCmd::Start { name } => start(&ledger, name, json),
         BranchCmd::Switch { name } => switch(&ledger, name, json),
-        BranchCmd::Merge { name } => merge(root, &ledger, name, jobs, json, quiet),
+        BranchCmd::Merge { name, message } => {
+            merge(root, &ledger, name, message.as_deref(), jobs, json, quiet)
+        }
         BranchCmd::Abandon { name, yes } => abandon(&ledger, name, *yes, json),
         BranchCmd::Purge { name, yes } => purge(&ledger, name, *yes, json),
     }
@@ -58,14 +60,23 @@ fn list(ledger: &Ledger, include_abandoned: bool, json: bool) -> Result<i32> {
             .iter()
             .map(|(name, state, base)| {
                 let scans = ledger.lane_scans(name).unwrap_or_default();
-                serde_json::json!({
+                let mut o = serde_json::json!({
                     "name": name,
                     "state": state,
                     "current": *name == current,
                     "scans": scans.len(),
                     "base_scan": base,
                     "tip_scan": scans.last(),
-                })
+                });
+                // Spec 020: the tip scan's message when it has one.
+                if let Some(m) = scans
+                    .last()
+                    .and_then(|t| ledger.scan_row(*t).ok().flatten())
+                    .and_then(|r| r.message)
+                {
+                    o["message"] = serde_json::json!(m);
+                }
+                o
             })
             .collect();
         println!("{}", serde_json::to_string(&arr)?);
@@ -77,8 +88,15 @@ fn list(ledger: &Ledger, include_abandoned: bool, json: bool) -> Result<i32> {
         let base = base.map_or("—".to_string(), |b| b.to_string());
         let tip = scans.last().map_or("—".to_string(), |t| t.to_string());
         let n = scans.len();
+        // The lane line wears its tip scan's message (spec 020).
+        let msg = scans
+            .last()
+            .and_then(|t| ledger.scan_row(*t).ok().flatten())
+            .and_then(|r| r.message)
+            .map(|m| format!(" — {}", crate::timeline::message_headline(&m)))
+            .unwrap_or_default();
         println!(
-            "{marker} {name} — {n} scan{}, base {base}, tip {tip} ({state})",
+            "{marker} {name} — {n} scan{}, base {base}, tip {tip} ({state}){msg}",
             if n == 1 { "" } else { "s" }
         );
     }
@@ -161,6 +179,7 @@ fn merge(
     root: &Path,
     ledger: &Ledger,
     name: &str,
+    message: Option<&str>,
     jobs: usize,
     json: bool,
     quiet: bool,
@@ -209,11 +228,26 @@ fn merge(
         }
     }
     // The merge scan is an ordinary scan on main: switch first so it
-    // records onto main, annotate its lineage after it commits.
+    // records onto main, annotate its lineage after it commits. Its
+    // message defaults to the lineage summary; `-m` overrides it — the
+    // merge columns are the machine truth either way (spec 020).
     ledger.set_current_branch(MAIN_BRANCH)?;
+    let msg = message
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("merge of '{name}' (scans {base}–{tip})"));
     let cfg = crate::config::Config::load(&root.join(crate::ledger::SPOOR_DIR))?;
-    let run =
-        crate::scan::run_scan(root, &cfg, ledger, jobs, quiet, "merge", event_base.as_ref())?;
+    let run = crate::scan::run_scan(
+        root,
+        &cfg,
+        ledger,
+        jobs,
+        quiet,
+        &crate::scan::ScanRequest {
+            trigger: "merge",
+            event_base: event_base.as_ref(),
+            message: Some(&msg),
+        },
+    )?;
     ledger.annotate_merge(run.scan_id, name, base, tip)?;
     ledger.set_branch_state(name, "merged")?;
     if json {

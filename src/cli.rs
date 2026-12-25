@@ -52,6 +52,21 @@ pub enum Commands {
         /// Rebuild the ledger from scratch (loses event history).
         #[arg(long)]
         rebuild: bool,
+        /// Record a message on the scan (spec 020): the owner's annotation,
+        /// stored verbatim — one line or multiline.
+        #[arg(short = 'm', long, value_name = "MSG")]
+        message: Option<String>,
+    },
+
+    /// Read or set a scan's message — the annotation layer (spec 020).
+    /// Bare `spoor note <scan>` prints it; `-m` sets/replaces it (""
+    /// clears). `<scan>` resolves like timeline's --since/--until.
+    Note {
+        /// Scan id (or date/datetime prefix → nearest scan).
+        scan: String,
+        /// Message text; "" clears it.
+        #[arg(short = 'm', long, value_name = "MSG")]
+        message: Option<String>,
     },
 
     /// Read-only diff of the live tree against the ledger.
@@ -288,7 +303,13 @@ pub enum BranchAction {
     /// Merge a lane into main: performs a fresh scan recorded on main,
     /// annotated with the lane's lineage; the lane is marked merged and
     /// the current lane returns to main. Works from any lane.
-    Merge { name: String },
+    Merge {
+        name: String,
+        /// Message for the merge scan (spec 020) — overrides the
+        /// auto-generated `merge of '<lane>' (scans A–B)`.
+        #[arg(short = 'm', long, value_name = "MSG")]
+        message: Option<String>,
+    },
     /// Hide a lane everywhere — its scans stay recorded but invisible
     /// (the ledger does not lie). Asks for confirmation unless --yes.
     Abandon {

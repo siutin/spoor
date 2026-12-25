@@ -100,6 +100,8 @@ Flags: `--path <prefix>` filters events (and the summary counts); `--since`/`--u
 
 `--no-corroborate` shows the raw recorded events. Watch-recorded moves are direct observation and never re-litigated. JSON output carries the same verdicts under a `corroboration` key.
 
+**Scan messages.** A scan can carry the owner's annotation — written at scan time (`spoor scan -m "…"`) or retroactively (`spoor note 12 -m "…"`). `spoor note 12` prints it; `-m ""` clears. Timeline headers append ` — <message>` (first line, ellipsized); `spoor branch` lane lines wear the tip scan's message; merge scans get `merge of '<lane>' (scans A–B)` unless `-m` overrides it. Messages are subjective narrative, not observational data — they're editable and ignored by reconcile/compare.
+
 ### 3. Checkpoints and `checkpoint:` addressing
 
 Every scan writes a compressed manifest to `.spoor/checkpoints/<scan-id>_<timestamp>.manifest.json.zst` — a complete picture of the tree at that scan.
@@ -174,7 +176,8 @@ Never touched `spoor branch`? Nothing changes: every scan sits on `main`, output
 | Command | What it does |
 |---------|-------------|
 | `init [path]` | Create `.spoor/`, initial scan. `--force` re-inits preserving journal/quarantine |
-| `scan` | Full rehash + ledger update. `--exit-code` for scripting, `--rebuild` to rebuild corrupt ledger (loses event history) |
+| `scan` | Full rehash + ledger update. `--exit-code` for scripting, `--rebuild` to rebuild corrupt ledger (loses event history), `-m` records a message on the scan |
+| `note <scan> [-m]` | Read or set a scan's message — the annotation layer; `-m ""` clears. `<scan>` resolves like `--since`/`--until` |
 | `status` | Read-only diff of live tree vs ledger |
 | `log` | Event history. `--since`, `--path` filters |
 | `timeline` | Windowed history per scan: `--path`, `--since`/`--until`, `--net`, `--include-meta`, `--no-collapse`, `--all`, `--show-empty`, `--no-corroborate`, `--branch`, `--expand-merges`, `--include-abandoned` |
@@ -186,7 +189,7 @@ Never touched `spoor branch`? Nothing changes: every scan sits on `main`, output
 | `plan <dir> --to <src>` | Generate reconciliation plan (read-only; default `./spoor-plan-<ts>.json`). `--conflict-policy`, `--no-multipart` |
 | `apply <plan>` | Execute plan, journaled. Interactive unless `--yes`; `--skip-blocked` skips content-less RESTOREs |
 | `rollback <id\|latest>` | Inverse-replay an apply journal. `--force` quarantines divergent files |
-| `branch` | Narrative lanes: `start`, `switch`, `merge`, `abandon`, `purge` (bare = list) |
+| `branch` | Narrative lanes: `start`, `switch`, `merge` (`-m` overrides the auto merge message), `abandon`, `purge` (bare = list) |
 | `watch` | inotify move recorder. `--daemon/--stop/--status` |
 | `gc` | Tombstone + checkpoint cleanup (retention is infinite by default; always opt-in) |
 | `completion <shell>` | Shell completions |

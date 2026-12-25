@@ -13,11 +13,11 @@ pub const SPOOR_DIR: &str = ".spoor";
 /// Pre-rename state directory; migrated to `.spoor` on first use (spec 017).
 pub const LEGACY_DIR: &str = ".cairn";
 pub const LEDGER_FILE: &str = "ledger.sqlite";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// The lane that always exists (spec 019).
 pub const MAIN_BRANCH: &str = "main";
 
-const SCHEMA_V2: &str = r#"
+const SCHEMA_V3: &str = r#"
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -47,6 +47,13 @@ CREATE INDEX idx_entries_hash   ON entries(hash)   WHERE present = 1;
 CREATE INDEX idx_entries_inode  ON entries(dev, inode) WHERE present = 1;
 CREATE INDEX idx_entries_parent ON entries(path);
 
+-- Column notes live OUTSIDE the CREATE body — text between CREATE TABLE
+-- and its closing paren is stored verbatim in sqlite_master, where `--`
+-- comments break future ALTER TABLE ... DROP COLUMN rewrites.
+-- scans.branch (spec 019): the lane the scan recorded onto; merge scans
+--   carry merged_branch/merge_base_scan/merge_tip_scan lineage.
+-- scans.message (spec 020): the owner's annotation — subjective
+--   narrative, not observational data; NULL when unset.
 CREATE TABLE scans (
   id          INTEGER PRIMARY KEY,
   started_at  REAL NOT NULL,
@@ -56,12 +63,11 @@ CREATE TABLE scans (
   dirs        INTEGER,
   bytes       INTEGER,
   status      TEXT NOT NULL,
-  -- spec 019: the lane this scan recorded onto; merge scans carry the
-  -- merged lane's name and its first/last scan ids.
   branch          TEXT NOT NULL DEFAULT 'main',
   merged_branch   TEXT,
   merge_base_scan INTEGER,
-  merge_tip_scan  INTEGER
+  merge_tip_scan  INTEGER,
+  message         TEXT
 );
 CREATE INDEX idx_scans_branch ON scans(branch);
 
@@ -119,6 +125,8 @@ pub struct ScanRow {
     pub merged_branch: Option<String>,
     pub merge_base_scan: Option<i64>,
     pub merge_tip_scan: Option<i64>,
+    /// The owner's annotation (spec 020); NULL when unset.
+    pub message: Option<String>,
 }
 
 /// A row from the `branches` table — one non-main lane (spec 019).
@@ -188,7 +196,7 @@ fn configure(conn: &Connection) -> Result<()> {
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let mut version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(Error::Ledger(format!(
             "ledger schema version {version} is newer than this spoor supports \
@@ -198,11 +206,11 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version == 0 {
         conn.execute_batch("BEGIN;")?;
         let res = (|| -> Result<()> {
-            conn.execute_batch(SCHEMA_V2)?;
+            conn.execute_batch(SCHEMA_V3)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key,value) VALUES
-                 ('schema_version','2'),
+                 ('schema_version','3'),
                  ('hash_algo','blake3'),
                  ('cairn_version', ?1),
                  ('root_created_at', ?2)",
@@ -211,7 +219,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             Ok(())
         })();
         match res {
-            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")?;
+                version = SCHEMA_VERSION;
+            }
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK;");
                 return Err(e);
@@ -242,6 +253,29 @@ fn migrate(conn: &Connection) -> Result<()> {
             Ok(())
         })();
         match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")?;
+                version = 2;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    // v2 → v3 (spec 020): scans gain `message`. Additive and in-place;
+    // pre-existing scans keep NULL.
+    if version == 2 {
+        conn.execute_batch("BEGIN;")?;
+        let res = (|| -> Result<()> {
+            conn.execute_batch(
+                "ALTER TABLE scans ADD COLUMN message TEXT;
+                 UPDATE meta SET value='3' WHERE key='schema_version';",
+            )?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            Ok(())
+        })();
+        match res {
             Ok(()) => conn.execute_batch("COMMIT;")?,
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK;");
@@ -257,7 +291,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if sv.as_deref() != Some("2") {
+    if sv.as_deref() != Some("3") {
         return Err(Error::Ledger(
             "ledger is corrupt or not a spoor ledger (meta.schema_version missing); \
              recover with `spoor scan --rebuild` (loses event history)"
@@ -690,7 +724,8 @@ impl Ledger {
         let mut st = self.conn.prepare(
             "SELECT id, COALESCE(finished_at, started_at) AS ts,
                     COALESCE(files,0)+COALESCE(dirs,0) AS n,
-                    branch, merged_branch, merge_base_scan, merge_tip_scan
+                    branch, merged_branch, merge_base_scan, merge_tip_scan,
+                    message
              FROM scans WHERE status='ok' ORDER BY id",
         )?;
         let rows = st.query_map([], |r| {
@@ -702,9 +737,49 @@ impl Ledger {
                 merged_branch: r.get(4)?,
                 merge_base_scan: r.get(5)?,
                 merge_tip_scan: r.get(6)?,
+                message: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// One scan row by id (`spoor note` needs existence + current text).
+    pub fn scan_row(&self, id: i64) -> Result<Option<ScanRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, COALESCE(finished_at, started_at) AS ts,
+                        COALESCE(files,0)+COALESCE(dirs,0) AS n,
+                        branch, merged_branch, merge_base_scan, merge_tip_scan,
+                        message
+                 FROM scans WHERE id=?1 AND status='ok'",
+                params![id],
+                |r| {
+                    Ok(ScanRow {
+                        id: r.get(0)?,
+                        ts: r.get(1)?,
+                        entries: r.get(2)?,
+                        branch: r.get(3)?,
+                        merged_branch: r.get(4)?,
+                        merge_base_scan: r.get(5)?,
+                        merge_tip_scan: r.get(6)?,
+                        message: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Write or clear a scan's message (spec 020). The message is the
+    /// owner's annotation layer — stored verbatim, editable; an empty
+    /// string clears to NULL.
+    pub fn set_message(&self, scan_id: i64, message: Option<&str>) -> Result<()> {
+        let message = message.filter(|m| !m.is_empty());
+        self.conn.execute(
+            "UPDATE scans SET message=?1 WHERE id=?2",
+            params![message, scan_id],
+        )?;
+        Ok(())
     }
 
     /// Event history, oldest first, optionally filtered.

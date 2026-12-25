@@ -468,7 +468,7 @@ fn pre_feature_ledger_migrates() {
     assert_eq!(code, 0, "{e}");
 
     // Downgrade the ledger to schema v1 — the shape pre-019 spoor wrote:
-    // no lanes, no merge columns, no branches table.
+    // no lanes, no merge columns, no branches table, no message column.
     sql(
         &root,
         "DROP INDEX idx_scans_branch;
@@ -476,6 +476,7 @@ fn pre_feature_ledger_migrates() {
          ALTER TABLE scans DROP COLUMN merged_branch;
          ALTER TABLE scans DROP COLUMN merge_base_scan;
          ALTER TABLE scans DROP COLUMN merge_tip_scan;
+         ALTER TABLE scans DROP COLUMN message;
          DROP TABLE branches;
          UPDATE meta SET value='1' WHERE key='schema_version';
          PRAGMA user_version=1;",
@@ -506,9 +507,9 @@ fn pre_feature_ledger_migrates() {
     let branches = sqlq(&root, "SELECT DISTINCT branch FROM scans");
     assert_eq!(branches.trim(), "main", "{branches}");
 
-    // A v2 sanity gate still holds: the meta row says 2.
+    // The v1 ledger landed on the current schema in one open.
     let sv = sqlq(&root, "SELECT value FROM meta WHERE key='schema_version'");
-    assert_eq!(sv.trim(), "2", "{sv}");
+    assert_eq!(sv.trim(), "3", "{sv}");
 }
 
 /// Branch scans get checkpoints and stay addressable by global scan id —
