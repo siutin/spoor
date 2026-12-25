@@ -13,9 +13,11 @@ pub const SPOOR_DIR: &str = ".spoor";
 /// Pre-rename state directory; migrated to `.spoor` on first use (spec 017).
 pub const LEGACY_DIR: &str = ".cairn";
 pub const LEDGER_FILE: &str = "ledger.sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// The lane that always exists (spec 019).
+pub const MAIN_BRANCH: &str = "main";
 
-const SCHEMA_V1: &str = r#"
+const SCHEMA_V2: &str = r#"
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -53,7 +55,23 @@ CREATE TABLE scans (
   files       INTEGER,
   dirs        INTEGER,
   bytes       INTEGER,
-  status      TEXT NOT NULL
+  status      TEXT NOT NULL,
+  -- spec 019: the lane this scan recorded onto; merge scans carry the
+  -- merged lane's name and its first/last scan ids.
+  branch          TEXT NOT NULL DEFAULT 'main',
+  merged_branch   TEXT,
+  merge_base_scan INTEGER,
+  merge_tip_scan  INTEGER
+);
+CREATE INDEX idx_scans_branch ON scans(branch);
+
+-- spec 019: non-main lanes (main is implicit — it always exists and can
+-- never be merged, abandoned, or purged).
+CREATE TABLE branches (
+  name       TEXT PRIMARY KEY,
+  state      TEXT NOT NULL CHECK (state IN ('open','merged','abandoned')),
+  base_scan  INTEGER,
+  created_at REAL NOT NULL
 );
 
 CREATE TABLE events (
@@ -87,12 +105,29 @@ pub struct PrevState {
 }
 
 /// A completed row from the `scans` table — one timeline window boundary.
+#[derive(Clone)]
 pub struct ScanRow {
     pub id: i64,
     /// Finish time (fall back to start) as epoch seconds.
     pub ts: f64,
     /// files + dirs recorded by the scan.
     pub entries: i64,
+    /// The lane this scan recorded onto (spec 019; 'main' by default).
+    pub branch: String,
+    /// Merge lineage on a main-lane merge scan (spec 019): the merged
+    /// lane's name and its first/last scan ids.
+    pub merged_branch: Option<String>,
+    pub merge_base_scan: Option<i64>,
+    pub merge_tip_scan: Option<i64>,
+}
+
+/// A row from the `branches` table — one non-main lane (spec 019).
+pub struct BranchRow {
+    pub name: String,
+    /// open | merged | abandoned.
+    pub state: String,
+    /// The scan id the lane forked at (latest scan at `branch start`).
+    pub base_scan: Option<i64>,
 }
 
 /// A row from the `events` table.
@@ -163,16 +198,47 @@ fn migrate(conn: &Connection) -> Result<()> {
     if version == 0 {
         conn.execute_batch("BEGIN;")?;
         let res = (|| -> Result<()> {
-            conn.execute_batch(SCHEMA_V1)?;
+            conn.execute_batch(SCHEMA_V2)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             conn.execute(
                 "INSERT OR IGNORE INTO meta(key,value) VALUES
-                 ('schema_version','1'),
+                 ('schema_version','2'),
                  ('hash_algo','blake3'),
                  ('cairn_version', ?1),
                  ('root_created_at', ?2)",
                 params![env!("CARGO_PKG_VERSION"), now_f64().to_string()],
             )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
+    // v1 → v2 (spec 019): scans gain the lane + merge-lineage columns and
+    // the branches table appears. Additive and in-place; every pre-feature
+    // scan lands on 'main' via the column default.
+    if version == 1 {
+        conn.execute_batch("BEGIN;")?;
+        let res = (|| -> Result<()> {
+            conn.execute_batch(
+                "ALTER TABLE scans ADD COLUMN branch TEXT NOT NULL DEFAULT 'main';
+                 ALTER TABLE scans ADD COLUMN merged_branch TEXT;
+                 ALTER TABLE scans ADD COLUMN merge_base_scan INTEGER;
+                 ALTER TABLE scans ADD COLUMN merge_tip_scan INTEGER;
+                 CREATE INDEX idx_scans_branch ON scans(branch);
+                 CREATE TABLE branches (
+                   name       TEXT PRIMARY KEY,
+                   state      TEXT NOT NULL CHECK (state IN ('open','merged','abandoned')),
+                   base_scan  INTEGER,
+                   created_at REAL NOT NULL
+                 );
+                 UPDATE meta SET value='2' WHERE key='schema_version';",
+            )?;
+            conn.pragma_update(None, "user_version", 2)?;
             Ok(())
         })();
         match res {
@@ -191,7 +257,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if sv.as_deref() != Some("1") {
+    if sv.as_deref() != Some("2") {
         return Err(Error::Ledger(
             "ledger is corrupt or not a spoor ledger (meta.schema_version missing); \
              recover with `spoor scan --rebuild` (loses event history)"
@@ -244,11 +310,12 @@ impl Ledger {
         })
     }
 
-    /// Insert a `scans` row with status 'running'; returns its id.
-    pub fn begin_scan(&self, trigger: &str) -> Result<i64> {
+    /// Insert a `scans` row with status 'running' on `branch`; returns its id.
+    pub fn begin_scan(&self, trigger: &str, branch: &str) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO scans(started_at, trigger, status) VALUES (?1, ?2, 'running')",
-            params![now_f64(), trigger],
+            "INSERT INTO scans(started_at, trigger, status, branch)
+             VALUES (?1, ?2, 'running', ?3)",
+            params![now_f64(), trigger, branch],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -259,6 +326,153 @@ impl Ledger {
             params![now_f64(), files, dirs, bytes, status, id],
         )?;
         Ok(())
+    }
+
+    // ---------- lanes (spec 019) ----------
+
+    fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key=?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The lane new scans record onto — workflow state in `meta`, not
+    /// config. Absent key = 'main' (pre-feature ledgers, fresh inits).
+    pub fn current_branch(&self) -> Result<String> {
+        Ok(self
+            .meta("current_branch")?
+            .unwrap_or_else(|| MAIN_BRANCH.to_string()))
+    }
+
+    pub fn set_current_branch(&self, name: &str) -> Result<()> {
+        self.set_meta("current_branch", name)
+    }
+
+    /// A non-main lane's row; `main` has no row (it is implicit).
+    pub fn branch_row(&self, name: &str) -> Result<Option<BranchRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT name, state, base_scan FROM branches WHERE name=?1",
+                params![name],
+                |r| {
+                    Ok(BranchRow {
+                        name: r.get(0)?,
+                        state: r.get(1)?,
+                        base_scan: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// All lanes except `main`, oldest first.
+    pub fn list_branches(&self) -> Result<Vec<BranchRow>> {
+        let mut st = self.conn.prepare(
+            "SELECT name, state, base_scan FROM branches
+             ORDER BY created_at, name",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(BranchRow {
+                name: r.get(0)?,
+                state: r.get(1)?,
+                base_scan: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn create_branch(&self, name: &str, base_scan: Option<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO branches(name, state, base_scan, created_at)
+             VALUES (?1, 'open', ?2, ?3)",
+            params![name, base_scan, now_f64()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_branch_state(&self, name: &str, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE branches SET state=?2 WHERE name=?1",
+            params![name, state],
+        )?;
+        Ok(())
+    }
+
+    /// Scan ids recorded on a lane, oldest first.
+    pub fn lane_scans(&self, branch: &str) -> Result<Vec<i64>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM scans WHERE branch=?1 AND status='ok' ORDER BY id")?;
+        let rows = st.query_map(params![branch], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Latest completed scan id — the "current position" a new lane forks at.
+    pub fn latest_scan_id(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT MAX(id) FROM scans WHERE status='ok'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Stamp merge lineage onto a main-lane merge scan (spec 019):
+    /// `base`/`tip` are the merged lane's first/last scan ids.
+    pub fn annotate_merge(
+        &self,
+        scan_id: i64,
+        merged_branch: &str,
+        base: i64,
+        tip: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE scans SET merged_branch=?2, merge_base_scan=?3, merge_tip_scan=?4
+             WHERE id=?1",
+            params![scan_id, merged_branch, base, tip],
+        )?;
+        Ok(())
+    }
+
+    /// Actually delete a lane: its events, its scan rows, its branch row.
+    /// Returns the number of scan rows deleted. The only destructive op
+    /// (spec 019); callers restrict it to abandoned lanes + --yes.
+    ///
+    /// `entries.first_seen/last_seen` may dangle to the deleted scan ids —
+    /// the FK is dropped for this transaction (it must be toggled outside
+    /// one). The only consumer, tombstone gc, tolerates missing scan rows.
+    pub fn purge_branch(&self, name: &str) -> Result<u64> {
+        self.conn.pragma_update(None, "foreign_keys", false)?;
+        let res = (|| -> Result<u64> {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM events WHERE scan_id IN
+                 (SELECT id FROM scans WHERE branch=?1)",
+                params![name],
+            )?;
+            let n = tx.execute("DELETE FROM scans WHERE branch=?1", params![name])?;
+            tx.execute("DELETE FROM branches WHERE name=?1", params![name])?;
+            tx.commit()?;
+            Ok(n as u64)
+        })();
+        self.conn.pragma_update(None, "foreign_keys", true)?;
+        res
     }
 
     /// Load the full current state (present rows + tombstones).
@@ -322,19 +536,41 @@ impl Ledger {
     /// append the attributed events — in one transaction.
     /// `similarity_threshold` is the config's moved_modified threshold, used
     /// to corroborate hash-changed inode pairings (spec 013).
-    /// Returns the changes (for reporting).
+    /// `event_base` (spec 019 merge): when set, the *recorded events*
+    /// describe `event_base` → `new` — the merge window's main-tip →
+    /// tree-now aggregate. Entry updates always reconcile the real ledger
+    /// state (only it can drive the move/tombstone machinery); no replay.
+    /// Returns the changes reported to the user (the event view).
     pub fn apply_scan(
         &self,
         new: &TreeState,
         scan_id: i64,
         source: &str,
         similarity_threshold: f64,
+        event_base: Option<&TreeState>,
     ) -> Result<Vec<Change>> {
         let prev = self.load_entries()?;
         let watch = self.pending_watch_moves()?;
         let forced = crate::reconcile_scan::compose_watch_pairs(&watch, new);
         let changes =
             crate::reconcile_scan::reconcile_watch(&prev, new, &forced, similarity_threshold);
+        // The event view: an ordinary scan emits `changes`; a merge scan
+        // emits the base→tree aggregate, freshly diffed (no replay of the
+        // lane's event rows). Watch pairings belong to the real diff only.
+        let event_changes = event_base.map(|base| {
+            let mut present = base.entries.clone();
+            // Checkpoint manifests don't carry the root "" entry — take
+            // the scan's own so the merge window neither invents a CREATE
+            // for it nor reports its mtime churn.
+            if let Some(root) = new.entries.get("") {
+                present.insert(String::new(), root.clone());
+            }
+            let base_prev = PrevState {
+                present,
+                tombstones: BTreeMap::new(),
+            };
+            crate::reconcile_scan::reconcile_watch(&base_prev, new, &[], similarity_threshold)
+        });
         let ts = now_f64();
         let tx = self.conn.unchecked_transaction()?;
 
@@ -394,16 +630,37 @@ impl Ledger {
             params![scan_id],
         )?;
 
+        // Watch-attributed moves: the event rows already exist — mark them
+        // consumed by this scan; the event view must not re-emit them.
+        let mut watch_pairs: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
         for c in &changes {
+            if c.watch_ids.is_empty() {
+                continue;
+            }
+            if let Some(o) = &c.old_path {
+                watch_pairs.insert((o.clone(), c.path.clone()));
+            }
+            for id in &c.watch_ids {
+                tx.execute(
+                    "UPDATE events SET scan_id=?1 WHERE id=?2",
+                    params![scan_id, id],
+                )?;
+            }
+        }
+        let emit = event_changes.as_ref().unwrap_or(&changes);
+        for c in emit {
             if !c.watch_ids.is_empty() {
-                // Watch-attributed move: the event rows already exist.
-                // Mark them consumed by this scan; insert nothing more.
-                for id in &c.watch_ids {
-                    tx.execute(
-                        "UPDATE events SET scan_id=?1 WHERE id=?2",
-                        params![scan_id, id],
-                    )?;
-                }
+                continue; // already-consumed watch rows, not re-emitted
+            }
+            // A merge's base→tree view may recompute a move the watcher
+            // already attributed — the witness rows win; don't double it.
+            if event_changes.is_some()
+                && c.kind == ChangeKind::Move
+                && c.old_path
+                    .as_ref()
+                    .is_some_and(|o| watch_pairs.contains(&(o.clone(), c.path.clone())))
+            {
                 continue;
             }
             for ev in c.events() {
@@ -424,7 +681,7 @@ impl Ledger {
             }
         }
         tx.commit()?;
-        Ok(changes)
+        Ok(event_changes.unwrap_or(changes))
     }
 
     /// Completed scans, oldest first (timeline window boundaries).
@@ -432,7 +689,8 @@ impl Ledger {
     pub fn query_scans(&self) -> Result<Vec<ScanRow>> {
         let mut st = self.conn.prepare(
             "SELECT id, COALESCE(finished_at, started_at) AS ts,
-                    COALESCE(files,0)+COALESCE(dirs,0) AS n
+                    COALESCE(files,0)+COALESCE(dirs,0) AS n,
+                    branch, merged_branch, merge_base_scan, merge_tip_scan
              FROM scans WHERE status='ok' ORDER BY id",
         )?;
         let rows = st.query_map([], |r| {
@@ -440,6 +698,10 @@ impl Ledger {
                 id: r.get(0)?,
                 ts: r.get(1)?,
                 entries: r.get(2)?,
+                branch: r.get(3)?,
+                merged_branch: r.get(4)?,
+                merge_base_scan: r.get(5)?,
+                merge_tip_scan: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

@@ -149,6 +149,26 @@ spoor verify backup.spoor.tar.zst    # rehash contents against embedded manifest
 
 Per-entry `OK/HASH_MISMATCH/MISSING/EXTRA`; exit 1 on any failure. Works on the live tree too (`spoor verify <dir>`), and on stamps written by older versions.
 
+### 7. Narrative lanes with `branch`
+
+```sh
+spoor branch start reorg       # new lane; base = current scan
+spoor scan                     # scans land on the lane you're on
+spoor branch switch main       # hop between lanes freely
+spoor branch merge reorg       # fold the lane's story back into main
+spoor branch abandon reorg     # hide a lane without merging (asks, or --yes)
+spoor branch purge reorg --yes # delete its scan rows for real (abandoned only)
+spoor branch                   # list lanes
+```
+
+Lanes are labels on scan history, not content forks — every `spoor scan` lands on whichever lane is current and the scan sequence stays global. `main` is the coarse storyline; `spoor branch merge` is an ordinary scan on main whose window diffs main-tip → tree-now, so it shows the lane's net effect once instead of replaying each event. Only `main` absorbs merges (no branch-of-branch merging); merging a lane with no scans refuses — use `abandon` instead.
+
+`spoor timeline` defaults to the `main` view: lane windows stay out, merged lanes appear as one `merge of 'name' (scans N–M)` window. `--branch <name>` shows a lane's own windows, `--expand-merges` nests them under the merge window, `--include-abandoned` unhides abandoned lanes. A merge where nothing changed since main tip is an empty window — recorded, but hidden unless `--show-empty`.
+
+`abandon` only hides a lane; `purge` is the one destructive op — it deletes the lane's scan and event rows outright. It refuses anything but abandoned lanes and requires `--yes`; a purged scan's checkpoint file is orphaned data, so recover via the remaining ledger/checkpoints, not the deleted window.
+
+Never touched `spoor branch`? Nothing changes: every scan sits on `main`, output is exactly what it was before.
+
 ## Command reference
 
 | Command | What it does |
@@ -157,7 +177,7 @@ Per-entry `OK/HASH_MISMATCH/MISSING/EXTRA`; exit 1 on any failure. Works on the 
 | `scan` | Full rehash + ledger update. `--exit-code` for scripting, `--rebuild` to rebuild corrupt ledger (loses event history) |
 | `status` | Read-only diff of live tree vs ledger |
 | `log` | Event history. `--since`, `--path` filters |
-| `timeline` | Windowed history per scan: `--path`, `--since`/`--until`, `--net`, `--include-meta`, `--no-collapse`, `--all`, `--show-empty`, `--no-corroborate` |
+| `timeline` | Windowed history per scan: `--path`, `--since`/`--until`, `--net`, `--include-meta`, `--no-collapse`, `--all`, `--show-empty`, `--no-corroborate`, `--branch`, `--expand-merges`, `--include-abandoned` |
 | `checkpoints` | List scan checkpoints (`--json` for machines) |
 | `stamp <out>` | Export snapshot. `--manifest-only` for compare-only exchange, `--format tar.zst\|zip`, `--label`, `--no-chunks` |
 | `manifest` | Emit manifest.json to stdout or `-o file` |
@@ -166,6 +186,7 @@ Per-entry `OK/HASH_MISMATCH/MISSING/EXTRA`; exit 1 on any failure. Works on the 
 | `plan <dir> --to <src>` | Generate reconciliation plan (read-only; default `./spoor-plan-<ts>.json`). `--conflict-policy`, `--no-multipart` |
 | `apply <plan>` | Execute plan, journaled. Interactive unless `--yes`; `--skip-blocked` skips content-less RESTOREs |
 | `rollback <id\|latest>` | Inverse-replay an apply journal. `--force` quarantines divergent files |
+| `branch` | Narrative lanes: `start`, `switch`, `merge`, `abandon`, `purge` (bare = list) |
 | `watch` | inotify move recorder. `--daemon/--stop/--status` |
 | `gc` | Tombstone + checkpoint cleanup (retention is infinite by default; always opt-in) |
 | `completion <shell>` | Shell completions |

@@ -397,6 +397,88 @@ pub struct ScanOpts {
     pub rebuild: bool,
 }
 
+/// What a recorded scan left behind: its row id, lane, counts, applied
+/// changes, and non-fatal warnings (including a failed checkpoint write).
+pub struct ScanRun {
+    pub scan_id: i64,
+    /// The lane the scan recorded onto (spec 019).
+    pub branch: String,
+    pub files: i64,
+    pub dirs: i64,
+    pub bytes: i64,
+    pub changes: Vec<crate::reconcile_scan::Change>,
+    pub warnings: Vec<String>,
+}
+
+/// The shared scan body: begin → scan_tree → apply_scan → finish →
+/// checkpoint. Records onto the ledger's current lane (spec 019) — a
+/// `merge` trigger is just an ordinary scan taken after switching to main,
+/// with `event_base` carrying the main-tip state the merge window diffs
+/// against.
+pub fn run_scan(
+    root: &Path,
+    cfg: &Config,
+    ledger: &Ledger,
+    jobs: usize,
+    quiet: bool,
+    trigger: &str,
+    event_base: Option<&TreeState>,
+) -> Result<ScanRun> {
+    let branch = ledger.current_branch()?;
+    let scan_id = ledger.begin_scan(trigger, &branch)?;
+    let out = match scan_tree(root, cfg, jobs) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = ledger.finish_scan(scan_id, 0, 0, 0, "interrupted");
+            return Err(e);
+        }
+    };
+    if !quiet {
+        for w in &out.warnings {
+            eprintln!("warning: {w}");
+        }
+    }
+    let changes = match ledger.apply_scan(
+        &out.state,
+        scan_id,
+        "scan",
+        cfg.similarity_threshold,
+        event_base,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ledger.finish_scan(scan_id, 0, 0, 0, "interrupted");
+            return Err(e);
+        }
+    };
+    ledger.finish_scan(
+        scan_id,
+        out.state.count_files() as i64,
+        out.state.count_dirs() as i64,
+        out.state.total_bytes() as i64,
+        "ok",
+    )?;
+    // Checkpoint after the ledger transaction commits (spec 010); failure
+    // is a warning, never a scan failure.
+    let mut warnings = out.warnings;
+    if let Err(e) = crate::checkpoint::write(root, scan_id, trigger, &out.state) {
+        let w = format!("checkpoint write failed: {e}");
+        if !quiet {
+            eprintln!("warning: {w}");
+        }
+        warnings.push(w);
+    }
+    Ok(ScanRun {
+        scan_id,
+        branch,
+        files: out.state.count_files() as i64,
+        dirs: out.state.count_dirs() as i64,
+        bytes: out.state.total_bytes() as i64,
+        changes,
+        warnings,
+    })
+}
+
 /// `spoor init [path] [--force]`
 pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     let root = path.canonicalize().map_err(|e| {
@@ -427,12 +509,12 @@ pub fn cmd_init(path: &Path, force: bool) -> Result<i32> {
     }
     let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::create(&root)?;
-    let scan_id = ledger.begin_scan("init")?;
+    let scan_id = ledger.begin_scan("init", &ledger.current_branch()?)?;
     let out = scan_tree(&root, &cfg, 0)?;
     for w in &out.warnings {
         eprintln!("warning: {w}");
     }
-    let changes = ledger.apply_scan(&out.state, scan_id, "scan", cfg.similarity_threshold)?;
+    let changes = ledger.apply_scan(&out.state, scan_id, "scan", cfg.similarity_threshold, None)?;
     ledger.finish_scan(
         scan_id,
         out.state.count_files() as i64,
@@ -468,66 +550,32 @@ pub fn cmd_scan(root: &Path, opts: &ScanOpts) -> Result<i32> {
     let state_dir = root.join(".spoor");
     let cfg = Config::load(&state_dir)?;
     let ledger = Ledger::open(root)?;
-    let scan_id = ledger.begin_scan("scan")?;
-    let out = match scan_tree(root, &cfg, opts.jobs) {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = ledger.finish_scan(scan_id, 0, 0, 0, "interrupted");
-            return Err(e);
-        }
-    };
-    if !opts.quiet {
-        for w in &out.warnings {
-            eprintln!("warning: {w}");
-        }
-    }
-    let changes = match ledger.apply_scan(&out.state, scan_id, "scan", cfg.similarity_threshold) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = ledger.finish_scan(scan_id, 0, 0, 0, "interrupted");
-            return Err(e);
-        }
-    };
-    ledger.finish_scan(
-        scan_id,
-        out.state.count_files() as i64,
-        out.state.count_dirs() as i64,
-        out.state.total_bytes() as i64,
-        "ok",
-    )?;
-    // Checkpoint after the ledger transaction commits (spec 010); failure
-    // is a warning, never a scan failure.
-    let mut warnings = out.warnings;
-    if let Err(e) = crate::checkpoint::write(root, scan_id, "scan", &out.state) {
-        let w = format!("checkpoint write failed: {e}");
-        if !opts.quiet {
-            eprintln!("warning: {w}");
-        }
-        warnings.push(w);
-    }
-    let summary = crate::reconcile_scan::summarize(&changes);
+    let run = run_scan(root, &cfg, &ledger, opts.jobs, opts.quiet, "scan", None)?;
+    let summary = crate::reconcile_scan::summarize(&run.changes);
     if opts.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "scan_id": scan_id,
-                "files": out.state.count_files(),
-                "dirs": out.state.count_dirs(),
-                "bytes": out.state.total_bytes(),
-                "warnings": warnings,
-                "summary": summary.to_json(),
-                "events": changes.iter().map(|c| c.to_json(Some(scan_id))).collect::<Vec<_>>(),
-            }))?
-        );
+        let mut o = serde_json::json!({
+            "scan_id": run.scan_id,
+            "files": run.files,
+            "dirs": run.dirs,
+            "bytes": run.bytes,
+            "warnings": run.warnings,
+            "summary": summary.to_json(),
+            "events": run.changes.iter().map(|c| c.to_json(Some(run.scan_id))).collect::<Vec<_>>(),
+        });
+        // Zero-friction (spec 019): the lane key only exists off main.
+        if run.branch != crate::ledger::MAIN_BRANCH {
+            o["branch"] = serde_json::json!(run.branch);
+        }
+        println!("{}", serde_json::to_string(&o)?);
     } else if !opts.quiet {
         println!(
             "scan {}: {} files, {} dirs, {} bytes",
-            scan_id,
-            out.state.count_files(),
-            out.state.count_dirs(),
-            out.state.total_bytes()
+            run.scan_id, run.files, run.dirs, run.bytes
         );
         println!("churn: {}", summary.describe());
+        if run.branch != crate::ledger::MAIN_BRANCH {
+            println!("on branch '{}'", run.branch);
+        }
     }
     if opts.exit_code && !summary.is_empty() {
         return Ok(1);
@@ -557,19 +605,40 @@ pub fn cmd_status(root: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i
         cfg.similarity_threshold,
     );
     let summary = crate::reconcile_scan::summarize(&changes);
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "files": out.state.count_files(),
-                "dirs": out.state.count_dirs(),
-                "bytes": out.state.total_bytes(),
-                "warnings": out.warnings,
-                "summary": summary.to_json(),
-                "changes": changes.iter().map(|c| c.to_json(None)).collect::<Vec<_>>(),
-            }))?
-        );
+    // Lane context (spec 019): off main, say where we are and how far the
+    // lane has drifted from its fork point.
+    let branch = ledger.current_branch()?;
+    let lane_ctx = if branch == crate::ledger::MAIN_BRANCH {
+        None
     } else {
+        let n = ledger.lane_scans(&branch)?.len();
+        let base = ledger
+            .branch_row(&branch)?
+            .and_then(|r| r.base_scan);
+        Some((branch.clone(), n, base))
+    };
+    if json {
+        let mut o = serde_json::json!({
+            "files": out.state.count_files(),
+            "dirs": out.state.count_dirs(),
+            "bytes": out.state.total_bytes(),
+            "warnings": out.warnings,
+            "summary": summary.to_json(),
+            "changes": changes.iter().map(|c| c.to_json(None)).collect::<Vec<_>>(),
+        });
+        if let Some((name, n, base)) = &lane_ctx {
+            o["branch"] = serde_json::json!({
+                "name": name, "scans": n, "base_scan": base,
+            });
+        }
+        println!("{}", serde_json::to_string(&o)?);
+    } else {
+        if let Some((name, n, base)) = &lane_ctx {
+            match base {
+                Some(b) => println!("on branch '{name}' — {n} scans since branching from scan {b}"),
+                None => println!("on branch '{name}' — {n} scans since branching"),
+            }
+        }
         if changes.is_empty() {
             println!("clean — tree matches ledger ({} files, {} dirs)",
                 out.state.count_files(), out.state.count_dirs());

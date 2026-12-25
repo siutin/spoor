@@ -106,6 +106,27 @@ pub enum Commands {
         /// data — show the recorded events raw (spec 014).
         #[arg(long)]
         no_corroborate: bool,
+        /// Show this lane's windows instead of main's (spec 019).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// After each merge window, print the merged lane's own windows
+        /// indented as a sub-section (spec 019).
+        #[arg(long)]
+        expand_merges: bool,
+        /// Also show abandoned lanes' windows (spec 019 forensic case;
+        /// required to view an abandoned lane with --branch).
+        #[arg(long)]
+        include_abandoned: bool,
+    },
+
+    /// Narrative lanes for scans (spec 019): branches fork the history,
+    /// not the tree. Bare `spoor branch` lists lanes.
+    Branch {
+        #[command(subcommand)]
+        action: Option<BranchAction>,
+        /// Show abandoned lanes too (list only — they are hidden by default).
+        #[arg(long)]
+        include_abandoned: bool,
     },
 
     /// List scan checkpoints (scan id, timestamp, entry count, size on disk).
@@ -254,5 +275,35 @@ pub enum Commands {
     Completion {
         /// bash | zsh | fish | elvish | powershell
         shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BranchAction {
+    /// Create a lane at the current position and switch to it.
+    /// Errors if the name is taken — even by an abandoned lane.
+    Start { name: String },
+    /// Switch the current lane (`main` is just a name).
+    Switch { name: String },
+    /// Merge a lane into main: performs a fresh scan recorded on main,
+    /// annotated with the lane's lineage; the lane is marked merged and
+    /// the current lane returns to main. Works from any lane.
+    Merge { name: String },
+    /// Hide a lane everywhere — its scans stay recorded but invisible
+    /// (the ledger does not lie). Asks for confirmation unless --yes.
+    Abandon {
+        name: String,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// DESTRUCTIVE — the one destructive op: actually delete an abandoned
+    /// lane's scan rows and events. Only works on abandoned lanes and
+    /// always requires --yes.
+    Purge {
+        name: String,
+        /// Required; there is no interactive path.
+        #[arg(long)]
+        yes: bool,
     },
 }

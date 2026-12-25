@@ -27,6 +27,12 @@ pub struct TimelineOpts {
     pub all: bool,
     pub show_empty: bool,
     pub no_corroborate: bool,
+    /// spec 019: show this lane's windows instead of main's.
+    pub branch: Option<String>,
+    /// spec 019: nest the merged lane's own windows under each merge window.
+    pub expand_merges: bool,
+    /// spec 019: include abandoned lanes (also unlocks `--branch` on one).
+    pub include_abandoned: bool,
     pub json: bool,
 }
 
@@ -47,8 +53,42 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
     let cfg = Config::load(&root.join(SPOOR_DIR))?;
     let ledger = Ledger::open(root)?;
     let scans = ledger.query_scans()?;
-    let lo = resolve_bound(&scans, opts.since.as_deref(), "--since")?;
-    let hi = resolve_bound(&scans, opts.until.as_deref(), "--until")?;
+
+    // Lane selection (spec 019). Default view is `main` alone — a user who
+    // never touches branches sees the pre-feature timeline byte-for-byte.
+    // `--include-abandoned` folds abandoned lanes' scans back into the
+    // default view; `--branch` swaps the whole view to one named lane.
+    let abandoned: HashSet<String> = ledger
+        .list_branches()?
+        .into_iter()
+        .filter(|r| r.state == "abandoned")
+        .map(|r| r.name)
+        .collect();
+    match opts.branch.as_deref() {
+        None | Some(crate::ledger::MAIN_BRANCH) => {}
+        Some(name) => match ledger.branch_row(name)? {
+            None => return Err(Error::usage(format!("no lane '{name}'"))),
+            Some(r) if r.state == "abandoned" && !opts.include_abandoned => {
+                return Err(Error::usage(format!(
+                    "lane '{name}' is abandoned (add --include-abandoned to view it)"
+                )));
+            }
+            Some(_) => {}
+        },
+    }
+    let view: Vec<ScanRow> = scans
+        .iter()
+        .filter(|s| match &opts.branch {
+            Some(b) => s.branch == *b,
+            None => {
+                s.branch == crate::ledger::MAIN_BRANCH
+                    || (opts.include_abandoned && abandoned.contains(&s.branch))
+            }
+        })
+        .cloned()
+        .collect();
+    let lo = resolve_bound(&view, opts.since.as_deref(), "--since")?;
+    let hi = resolve_bound(&view, opts.until.as_deref(), "--until")?;
     if let (Some(lo), Some(hi)) = (lo, hi)
         && lo > hi
     {
@@ -71,7 +111,8 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
 
     // Windows: in-range scans in order. The ledger's first scan is the
     // init baseline — its all-create event list is condensed to one line.
-    let baseline_id = scans.first().map(|s| s.id);
+    // (Scan 1 is always a main scan, so lane views never get a baseline.)
+    let baseline_id = view.first().map(|s| s.id).filter(|id| *id == 1);
     // Spec-014 corroboration state, built lazily — a run with no
     // hash-changed scan moves never touches the checkpoint files.
     let mut ckpt_index: Option<BTreeMap<i64, PathBuf>> = None;
@@ -79,100 +120,42 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
     // Entries-table fallback for spec-015 mtime resolution — loaded once,
     // on the first event whose checkpoint can't supply an mtime.
     let mut entries_state: Option<crate::ledger::PrevState> = None;
+    let mut ctx = Ctx {
+        root,
+        ledger: &ledger,
+        threshold: cfg.similarity_threshold,
+        by_scan: &mut by_scan,
+        ckpt_index: &mut ckpt_index,
+        ckpt_cache: &mut ckpt_cache,
+        entries_state: &mut entries_state,
+        all_scans: &scans,
+    };
     let mut windows: Vec<Window> = Vec::new();
-    for s in &scans {
+    for s in &view {
         if lo.is_some_and(|lo| s.id < lo) || hi.is_some_and(|hi| s.id > hi) {
             continue;
         }
-        let mut events = by_scan.remove(&s.id).unwrap_or_default();
-        if opts.net {
-            events = net_events(events);
-        }
-        let baseline = Some(s.id) == baseline_id;
-        if !baseline && events.is_empty() && !opts.show_empty {
+        let w = build_window(&mut ctx, s, Some(s.id) == baseline_id, opts)?;
+        if !w.baseline && w.display.is_empty() && !opts.show_empty {
             continue;
         }
-        // Corroborate hash-changed move attributions against the
-        // before/after checkpoints (spec 014) — read-only; the recorded
-        // events themselves are never touched.
-        let prev_scan = scans.iter().rev().find(|x| x.id < s.id).map(|x| x.id);
-        let mut display = if opts.no_corroborate || baseline {
-            events.iter().map(DisplayEv::raw).collect()
-        } else {
-            let mut display = Vec::with_capacity(events.len());
-            for e in &events {
-                if !needs_corroboration(e) {
-                    display.push(DisplayEv::raw(e));
+        // --expand-merges: the merge window is the summary; the lane's own
+        // windows nest beneath it as a sub-section.
+        let mut expanded = Vec::new();
+        if opts.expand_merges && w.merge.is_some() {
+            let tip = s.merge_tip_scan.unwrap_or(i64::MAX);
+            for ls in scans
+                .iter()
+                .filter(|x| Some(x.branch.as_str()) == w.merge_name() && x.id <= tip)
+            {
+                let sub = build_window(&mut ctx, ls, false, opts)?;
+                if sub.display.is_empty() && !opts.show_empty {
                     continue;
                 }
-                // Build the checkpoint index on first actual need — doing
-                // it unconditionally would poison ckpt_index with an
-                // empty map for windows that have nothing to corroborate.
-                let index = match &ckpt_index {
-                    Some(i) => i,
-                    None => ckpt_index.insert(checkpoint_index(root)?),
-                };
-                let verdict = match prev_scan {
-                    Some(pid) => corroborate_move(
-                        index,
-                        &mut ckpt_cache,
-                        pid,
-                        s.id,
-                        e.old_path.as_deref().unwrap_or(""),
-                        &e.path,
-                        cfg.similarity_threshold,
-                    ),
-                    None => Corr::Unavailable,
-                };
-                display.extend(corroborated_events(e, verdict));
-            }
-            display
-        };
-        // Resolve each line's displayed timestamp: the file's own mtime
-        // (spec 015). After-state kinds (create/modify/move/meta/link)
-        // read the scan-k checkpoint — the state that scan recorded —
-        // then the live entries table; deletes read the before-window
-        // checkpoint, then the tombstone record. Missing evidence falls
-        // back to the event's own ts; never a display error.
-        for d in &mut display {
-            let delete = d.kind == "delete";
-            let ckpt_scan = if delete { prev_scan } else { Some(s.id) };
-            if let Some(cs) = ckpt_scan {
-                let index = match &ckpt_index {
-                    Some(i) => i,
-                    None => ckpt_index.insert(checkpoint_index(root)?),
-                };
-                d.mtime = ckpt_mtime(index, &mut ckpt_cache, cs, &d.path);
-            }
-            if d.mtime.is_none() {
-                let st = match &entries_state {
-                    Some(st) => st,
-                    None => entries_state.insert(ledger.load_entries()?),
-                };
-                d.mtime = if delete {
-                    st.tombstones.get(&d.path)
-                } else {
-                    st.present.get(&d.path)
-                }
-                .map(|e| e.mtime);
+                expanded.push(sub);
             }
         }
-        // Chronological within the window: (displayed ts, id) ascending —
-        // a corroboration delete+create pair shares one (ts, id), and the
-        // stable sort keeps delete first (spec 015).
-        display.sort_by(|a, b| {
-            a.shown_ts()
-                .partial_cmp(&b.shown_ts())
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.id.cmp(&b.id))
-        });
-        windows.push(Window {
-            scan_id: s.id,
-            ts: s.ts,
-            entries: s.entries,
-            baseline,
-            display,
-        });
+        windows.push(Window { expanded, ..w });
     }
 
     if opts.json {
@@ -183,12 +166,147 @@ pub fn cmd_timeline(root: &Path, opts: &TimelineOpts) -> Result<i32> {
     Ok(0)
 }
 
+/// Shared per-scan window construction — the corroboration caches and the
+/// whole-ledger scan list live across both top-level windows and
+/// --expand-merges sub-windows.
+struct Ctx<'a> {
+    root: &'a Path,
+    ledger: &'a Ledger,
+    threshold: f64,
+    by_scan: &'a mut BTreeMap<i64, Vec<EventRow>>,
+    ckpt_index: &'a mut Option<BTreeMap<i64, PathBuf>>,
+    ckpt_cache: &'a mut HashMap<i64, Option<ParsedManifest>>,
+    entries_state: &'a mut Option<crate::ledger::PrevState>,
+    /// Every scan, all lanes — "the checkpoint before this scan" is
+    /// global: a scan always diffs the ledger's whole prior state.
+    all_scans: &'a [ScanRow],
+}
+
+fn build_window(
+    ctx: &mut Ctx,
+    s: &ScanRow,
+    baseline: bool,
+    opts: &TimelineOpts,
+) -> Result<Window> {
+    let mut events = ctx.by_scan.remove(&s.id).unwrap_or_default();
+    if opts.net {
+        events = net_events(events);
+    }
+    // Corroborate hash-changed move attributions against the
+    // before/after checkpoints (spec 014) — read-only; the recorded
+    // events themselves are never touched.
+    let prev_scan = ctx
+        .all_scans
+        .iter()
+        .rev()
+        .find(|x| x.id < s.id)
+        .map(|x| x.id);
+    let mut display = if opts.no_corroborate || baseline {
+        events.iter().map(DisplayEv::raw).collect()
+    } else {
+        let mut display = Vec::with_capacity(events.len());
+        for e in &events {
+            if !needs_corroboration(e) {
+                display.push(DisplayEv::raw(e));
+                continue;
+            }
+            // Build the checkpoint index on first actual need — doing
+            // it unconditionally would poison ckpt_index with an
+            // empty map for windows that have nothing to corroborate.
+            let index = match ctx.ckpt_index {
+                Some(i) => i,
+                None => ctx.ckpt_index.insert(checkpoint_index(ctx.root)?),
+            };
+            let verdict = match prev_scan {
+                Some(pid) => corroborate_move(
+                    index,
+                    ctx.ckpt_cache,
+                    pid,
+                    s.id,
+                    e.old_path.as_deref().unwrap_or(""),
+                    &e.path,
+                    ctx.threshold,
+                ),
+                None => Corr::Unavailable,
+            };
+            display.extend(corroborated_events(e, verdict));
+        }
+        display
+    };
+    // Resolve each line's displayed timestamp: the file's own mtime
+    // (spec 015). After-state kinds (create/modify/move/meta/link)
+    // read the scan-k checkpoint — the state that scan recorded —
+    // then the live entries table; deletes read the before-window
+    // checkpoint, then the tombstone record. Missing evidence falls
+    // back to the event's own ts; never a display error.
+    for d in &mut display {
+        let delete = d.kind == "delete";
+        let ckpt_scan = if delete { prev_scan } else { Some(s.id) };
+        if let Some(cs) = ckpt_scan {
+            let index = match ctx.ckpt_index {
+                Some(i) => i,
+                None => ctx.ckpt_index.insert(checkpoint_index(ctx.root)?),
+            };
+            d.mtime = ckpt_mtime(index, ctx.ckpt_cache, cs, &d.path);
+        }
+        if d.mtime.is_none() {
+            let st = match ctx.entries_state {
+                Some(st) => st,
+                None => ctx
+                    .entries_state
+                    .insert(ctx.ledger.load_entries()?),
+            };
+            d.mtime = if delete {
+                st.tombstones.get(&d.path)
+            } else {
+                st.present.get(&d.path)
+            }
+            .map(|e| e.mtime);
+        }
+    }
+    // Chronological within the window: (displayed ts, id) ascending —
+    // a corroboration delete+create pair shares one (ts, id), and the
+    // stable sort keeps delete first (spec 015).
+    display.sort_by(|a, b| {
+        a.shown_ts()
+            .partial_cmp(&b.shown_ts())
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.id.cmp(&b.id))
+    });
+    let merge = s
+        .merged_branch
+        .as_ref()
+        .map(|b| (b.clone(), s.merge_base_scan, s.merge_tip_scan));
+    Ok(Window {
+        scan_id: s.id,
+        ts: s.ts,
+        entries: s.entries,
+        branch: s.branch.clone(),
+        baseline,
+        merge,
+        expanded: Vec::new(),
+        display,
+    })
+}
+
 struct Window {
     scan_id: i64,
     ts: f64,
     entries: i64,
+    /// The lane this scan recorded onto (spec 019).
+    branch: String,
     baseline: bool,
+    /// Some((merged lane, its first scan, its last scan)) on merge scans.
+    merge: Option<(String, Option<i64>, Option<i64>)>,
+    /// --expand-merges sub-windows.
+    expanded: Vec<Window>,
     display: Vec<DisplayEv>,
+}
+
+impl Window {
+    fn merge_name(&self) -> Option<&str> {
+        self.merge.as_ref().map(|(b, _, _)| b.as_str())
+    }
 }
 
 /// One rendered event (spec 014). Usually a verbatim copy of the recorded
@@ -689,6 +807,55 @@ fn iso(ts: f64) -> String {
         .unwrap_or_else(|| format!("{ts}"))
 }
 
+/// One window's header plus its event lines — the shared unit for
+/// top-level printing and --expand-merges sub-sections (spec 019).
+/// `in_expansion` suppresses the lane tag (the sub-section header names it).
+fn window_lines(w: &Window, opts: &TimelineOpts, in_expansion: bool) -> Vec<String> {
+    if w.baseline {
+        return vec![format!(
+            "scan {} · baseline · {} · {} entries",
+            w.scan_id,
+            iso(w.ts),
+            w.entries
+        )];
+    }
+    let c = counts(&w.display);
+    let mut header = format!("scan {} · {}", w.scan_id, iso(w.ts));
+    // Merge windows headline their lineage: the scan is main's record of
+    // the lane folding in (spec 019).
+    if let Some((merged, base, tip)) = &w.merge {
+        let range = match (base, tip) {
+            (Some(b), Some(t)) => format!("scans {b}–{t}"),
+            _ => "no scans".to_string(),
+        };
+        header.push_str(&format!(" · merge of '{merged}' ({range})"));
+    }
+    // Windows shown off their lane's home view carry the lane tag — e.g.
+    // an abandoned lane's scans folded into the default timeline by
+    // --include-abandoned.
+    if !in_expansion
+        && w.branch != crate::ledger::MAIN_BRANCH
+        && opts.branch.as_deref() != Some(w.branch.as_str())
+    {
+        header.push_str(&format!(" · lane '{}'", w.branch));
+    }
+    header.push_str(&format!(" · {}", summary_text(&c)));
+    let mut lines = vec![header];
+    if w.display.is_empty() {
+        return lines;
+    }
+    let mut ev = event_lines(&w.display, opts.no_collapse);
+    let more = ev.len().saturating_sub(EVENT_LINE_CAP);
+    if !opts.all && more > 0 {
+        ev.truncate(EVENT_LINE_CAP);
+    }
+    lines.extend(ev);
+    if more > 0 && !opts.all {
+        lines.push(format!("  … and {more} more"));
+    }
+    lines
+}
+
 fn print_human(windows: &[Window], opts: &TimelineOpts) {
     let mut first = true;
     for w in windows {
@@ -696,70 +863,73 @@ fn print_human(windows: &[Window], opts: &TimelineOpts) {
             println!();
         }
         first = false;
-        if w.baseline {
-            println!(
-                "scan {} · baseline · {} · {} entries",
-                w.scan_id,
-                iso(w.ts),
-                w.entries
-            );
-            continue;
-        }
-        let c = counts(&w.display);
-        println!("scan {} · {} · {}", w.scan_id, iso(w.ts), summary_text(&c));
-        if w.display.is_empty() {
-            continue;
-        }
-        let mut lines = event_lines(&w.display, opts.no_collapse);
-        let more = lines.len().saturating_sub(EVENT_LINE_CAP);
-        if !opts.all && more > 0 {
-            lines.truncate(EVENT_LINE_CAP);
-        }
-        for l in &lines {
+        for l in window_lines(w, opts, false) {
             println!("{l}");
         }
-        if more > 0 && !opts.all {
-            println!("  … and {more} more");
+        // --expand-merges sub-section: the merged lane's own windows,
+        // indented (spec 019).
+        if !w.expanded.is_empty() {
+            println!("  lane '{}' detail:", w.merge_name().unwrap_or(""));
+            for sub in &w.expanded {
+                for l in window_lines(sub, opts, true) {
+                    println!("    {l}");
+                }
+            }
         }
     }
 }
 
 fn print_json(windows: &[Window]) -> Result<()> {
-    let arr: Vec<Value> = windows
-        .iter()
-        .map(|w| {
-            let c = counts(&w.display);
-            let mut counts_obj = serde_json::Map::new();
-            for k in [
-                "created", "deleted", "moved", "modified", "meta", "relinked", "retyped",
-            ] {
-                counts_obj.insert(k.to_string(), json!(c.get(k).copied().unwrap_or(0)));
-            }
-            json!({
-                "scan_id": w.scan_id,
-                "ts": iso(w.ts),
-                "counts": counts_obj,
-                "events": w.display.iter().map(|e| {
-                    let mut o = json!({
-                        "ts": e.ts,
-                        "mtime": e.mtime,
-                        "kind": e.kind,
-                        "path": e.path,
-                        "old_path": e.old_path,
-                        "hash": e.hash,
-                        "source": e.source,
-                    });
-                    if let Some(n) = &e.note {
-                        o["note"] = json!(n);
-                    }
-                    if let Some(c) = &e.corroboration {
-                        o["corroboration"] = c.clone();
-                    }
-                    o
-                }).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
+    let arr: Vec<Value> = windows.iter().map(window_json).collect();
     println!("{}", serde_json::to_string(&arr)?);
     Ok(())
+}
+
+fn window_json(w: &Window) -> Value {
+    let c = counts(&w.display);
+    let mut counts_obj = serde_json::Map::new();
+    for k in [
+        "created", "deleted", "moved", "modified", "meta", "relinked", "retyped",
+    ] {
+        counts_obj.insert(k.to_string(), json!(c.get(k).copied().unwrap_or(0)));
+    }
+    let mut o = json!({
+        "scan_id": w.scan_id,
+        "ts": iso(w.ts),
+        "counts": counts_obj,
+        "events": w.display.iter().map(|e| {
+            let mut o = json!({
+                "ts": e.ts,
+                "mtime": e.mtime,
+                "kind": e.kind,
+                "path": e.path,
+                "old_path": e.old_path,
+                "hash": e.hash,
+                "source": e.source,
+            });
+            if let Some(n) = &e.note {
+                o["note"] = json!(n);
+            }
+            if let Some(c) = &e.corroboration {
+                o["corroboration"] = c.clone();
+            }
+            o
+        }).collect::<Vec<_>>(),
+    });
+    // Lane/merge keys exist only where spec-019 data exists — a ledger
+    // with no branch use serializes exactly as before.
+    if w.branch != crate::ledger::MAIN_BRANCH {
+        o["branch"] = json!(w.branch);
+    }
+    if let Some((merged, base, tip)) = &w.merge {
+        o["merge"] = json!({
+            "branch": merged,
+            "base_scan": base,
+            "tip_scan": tip,
+        });
+    }
+    if !w.expanded.is_empty() {
+        o["expanded"] = json!(w.expanded.iter().map(window_json).collect::<Vec<_>>());
+    }
+    o
 }

@@ -2,6 +2,7 @@
 //! main.rs is clap wiring only; logic lives in the modules.
 
 mod apply;
+mod branch;
 mod canon;
 mod checkpoint;
 mod cli;
@@ -91,6 +92,9 @@ fn run(cli: &cli::Cli) -> Result<i32> {
             all,
             show_empty,
             no_corroborate,
+            branch,
+            expand_merges,
+            include_abandoned,
         } => {
             let root = resolve_root(cli.root.as_deref())?;
             timeline::cmd_timeline(
@@ -105,9 +109,41 @@ fn run(cli: &cli::Cli) -> Result<i32> {
                     all: *all,
                     show_empty: *show_empty,
                     no_corroborate: *no_corroborate,
+                    branch: branch.clone(),
+                    expand_merges: *expand_merges,
+                    include_abandoned: *include_abandoned,
                     json: cli.json,
                 },
             )
+        }
+        cli::Commands::Branch {
+            action,
+            include_abandoned,
+        } => {
+            let root = resolve_root(cli.root.as_deref())?;
+            let cmd = match action {
+                None => branch::BranchCmd::List {
+                    include_abandoned: *include_abandoned,
+                },
+                Some(cli::BranchAction::Start { name }) => {
+                    branch::BranchCmd::Start { name: name.clone() }
+                }
+                Some(cli::BranchAction::Switch { name }) => {
+                    branch::BranchCmd::Switch { name: name.clone() }
+                }
+                Some(cli::BranchAction::Merge { name }) => {
+                    branch::BranchCmd::Merge { name: name.clone() }
+                }
+                Some(cli::BranchAction::Abandon { name, yes }) => branch::BranchCmd::Abandon {
+                    name: name.clone(),
+                    yes: *yes,
+                },
+                Some(cli::BranchAction::Purge { name, yes }) => branch::BranchCmd::Purge {
+                    name: name.clone(),
+                    yes: *yes,
+                },
+            };
+            branch::cmd_branch(&root, &cmd, jobs, cli.json, cli.quiet)
         }
         cli::Commands::Checkpoints => {
             let root = resolve_root(cli.root.as_deref())?;

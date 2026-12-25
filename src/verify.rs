@@ -474,7 +474,7 @@ fn verify_live(dir: &Path, jobs: usize, json: bool, quiet: bool) -> Result<i32> 
     let cfg = crate::config::Config::load(&state_dir)?;
     let ledger = crate::ledger::Ledger::open(&dir)?;
     let prev = ledger.load_entries()?;
-    let scan_id = ledger.begin_scan("verify")?;
+    let scan_id = ledger.begin_scan("verify", &ledger.current_branch()?)?;
     let out = match crate::scan::scan_tree(&dir, &cfg, jobs) {
         Ok(o) => o,
         Err(e) => {
